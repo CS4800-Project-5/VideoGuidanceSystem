@@ -59,10 +59,10 @@ yolo_camera_node.py  (ROS 2 wrapper; processes the newest frame, never a backlog
 
 | File | Purpose |
 | --- | --- |
-| `jetson.launch.py` | **The drone:** ZED camera (ZED SDK, GPU depth) + perception node with TensorRT, web dashboard, optional rosbag. |
-| `setup_jetson.sh` | One-time Jetson setup: ROS 2, ZED SDK + wrapper, PyTorch for Jetson, TensorRT engine, OSNet weights, `jetson-demo` command, optional start-at-boot. |
-| `zed_params_vgs.yaml` | ZED wrapper settings for the perception node (640x360 color + neural depth, everything else off). |
-| `vgs-perception.service` | systemd service template for starting the stack at boot (`setup_jetson.sh --autostart`). |
+| `jetson.launch.py` | **The drone:** perception node with TensorRT on the ZED (uses a running ZED, or starts it), web dashboard, optional rosbag. |
+| `setup_jetson.sh` | Prepares the repo on the (already set up) Jetson: no sudo, adds only files inside the repo folder (Python environment, TensorRT engine, OSNet weights, settings). `--check` only reports. |
+| `run_jetson.sh` | Starts `jetson.launch.py` with the setup files `setup_jetson.sh` found. |
+| `zed_params_vgs.yaml` | ZED wrapper settings, used only when our launch starts the ZED (640x360 color + neural depth, everything else off). |
 | `yolo_camera_node.py` | ROS 2 node: subscriptions, publishers, events, status. |
 | `pipeline.py` | The whole per-frame pipeline without ROS (detector, duplicate removal, tracker, identity, 3D positions). |
 | `detector.py` | YOLO on TensorRT / CUDA / CPU; builds TensorRT engines. |
@@ -227,74 +227,78 @@ Ctrl+C stops everything and closes the rosbag cleanly.
 
 ## Jetson Orin Nano + ZED (the drone)
 
-`jetson.launch.py` runs everything on the drone's Jetson: the ZED SDK computes depth on the GPU, and
-the perception node runs YOLO as a TensorRT FP16 engine, BoT-SORT with OSNet appearance features, and
-re-identification, all on the GPU. Needs JetPack 6.1 / 6.2 (L4T 36.4) or 6.0 (L4T 36.3).
+The Jetson is already set up (ROS 2, ZED SDK, ZED ROS 2 wrapper) and is also used for other work,
+so our code is only **added** to it: nothing is installed system-wide, nothing needs `sudo`, and
+nothing outside this repo folder is changed. `jetson.launch.py` uses the ZED if it is already
+running (whoever started it), and only starts the ZED wrapper itself if not. The perception node runs
+YOLO as a TensorRT FP16 engine, BoT-SORT with OSNet appearance features, and re-identification on the GPU.
 
-**Setup, once, on the Jetson, with internet** (takes a while: it builds the ZED wrapper and a TensorRT engine):
+**Once, on the Jetson, with internet:**
 
 ```bash
+git clone -b jetson-orin https://github.com/CS4800-Project-5/VideoGuidanceSystem.git ~/VideoGuidanceSystem
 cd ~/VideoGuidanceSystem
-bash setup_jetson.sh              # asks which ZED model you have
-bash setup_jetson.sh --check      # anytime: what is installed / missing
+bash setup_jetson.sh --check      # only looks: what is there, what is missing (changes nothing)
+bash setup_jetson.sh              # adds what is missing, inside this folder only
 ```
 
-It installs ROS 2 Humble, the ZED SDK and the ZED ROS 2 wrapper (in `~/zed_ws`; the same versions and
-folder as the mapping team's [Proj_1 Jetson setup](https://github.com/ArnavSingh121/Proj_1/tree/main/jetson),
-so the two can share one Jetson), PyTorch built for Jetson (fixing its missing cuDSS / cuSPARSELt
-libraries if needed), Ultralytics, a TensorRT engine of `yolo11s.pt`, the OSNet weights, and the
-`jetson-demo` command. Options: `--max-power` switches to the fastest power mode; `--autostart`
-starts the stack at every boot (systemd service `vgs-perception`, logs: `journalctl -u vgs-perception -f`).
+`setup_jetson.sh` finds the Jetson's ROS 2, ZED wrapper workspace (`~/zed_ws`, `~/ros2_ws`, ...; or
+`ZED_WS=/path bash setup_jetson.sh`), TensorRT and PyTorch, and uses them. It adds, all inside the repo
+folder: a Python environment `.venv` (it sees the Jetson's own packages and never replaces its PyTorch),
+Ultralytics, the YOLO weights and their TensorRT engine (5-15 minutes of GPU time, once), the OSNet
+weights, `vision_msgs` built in `.ros_ws` only if it isn't installed, and a small settings file
+`.vgs_config`. To remove everything, delete those (or the folder). If something can only be fixed by an
+admin (for example PyTorch missing an NVIDIA library), it stops and says exactly what to ask for.
 
-**Run** (in a new terminal):
+**Run:**
 
 ```bash
-jetson-demo                                 # same as: ros2 launch ./jetson.launch.py
-jetson-demo start_camera:=false             # the ZED is already running (e.g. the mapping stack)
-jetson-demo camera_fps:=30                  # more frames per second (default 15)
-jetson-demo record:=true bag_name:=flight1  # also record camera, depth and results
-jetson-demo model:=yolo11n.pt               # faster, finds fewer far-away people
+./run_jetson.sh                                # uses the running ZED, or starts it
+./run_jetson.sh start_camera:=false            # never start the ZED: wait for the usual one
+./run_jetson.sh record:=true bag_name:=flight1 # also record camera, depth and results
+./run_jetson.sh model:=yolo11n.pt              # faster, finds fewer far-away people
 ```
 
-On start, the node prints the web dashboard's address. Open **http://&lt;jetson-ip&gt;:8080** on any
-laptop or phone on the same network: live video with IDs and distances, who is in view, everyone it
-remembers, and every enter / leave event. With a monitor attached, the OpenCV window opens too
-(keys: **H** help, **P** people list, **T** trails, **D** depth overlay, **R** top-down view,
-**S** snapshot, **F** fullscreen, **Q** quit). Other teams read the results from the
-[`/perception/*` topics](docs/ros_interfaces.md); `/perception/tracks` carries each person's 3D
-position in meters.
+`run_jetson.sh` sources the right setup files (from `.vgs_config`) and runs `ros2 launch ./jetson.launch.py`
+with the options you give it. On start, the node prints the web dashboard's address. Open
+**http://&lt;jetson-ip&gt;:8080** on any laptop or phone on the same network: live video with IDs and
+distances, who is in view, everyone it remembers, and every enter / leave event. With a monitor attached,
+the OpenCV window opens too (keys: **H** help, **P** people list, **T** trails, **D** depth overlay,
+**R** top-down view, **S** snapshot, **F** fullscreen, **Q** quit). Ctrl+C stops what our launch started,
+never a ZED that was already running. Other teams read the results from the
+[`/perception/*` topics](docs/ros_interfaces.md); `/perception/tracks` carries each person's 3D position in meters.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `camera_model` | saved by setup | `zed`, `zedm`, `zed2`, `zed2i`, `zedx`, `zedxm`, ... |
-| `start_camera` | `true` | `false` to use a ZED wrapper that is already running |
-| `camera_fps` | `15` | frames per second the ZED publishes (max 30) |
-| `model` / `imgsz` | `yolo11s.pt` / `640` | YOLO weights and input size; a matching TensorRT engine (`yolo11s_640_fp16.engine`) is used automatically. After changing them, build a new engine: `MODEL=yolo11n.pt bash setup_jetson.sh`, or `engine:=true` builds it on first start |
+| `start_camera` | `auto` | `auto`: use a running ZED, else start the wrapper; `false`: always wait for someone else's; `true`: always start it |
+| `camera_topic` / `depth_topic` | `auto` | finds the ZED's color and depth images, whatever the camera's name (`/zed/...`, `/zed2i/...`) and wrapper version (`rgb/color/rect/image` or the older `rgb/image_rect_color`) |
+| `camera_model` / `camera_fps` | saved by setup / `15` | only used when our launch starts the ZED |
+| `model` / `imgsz` | `yolo11s.pt` / `640` | YOLO weights and input size; the matching TensorRT engine (`yolo11s_640_fp16.engine`) is used automatically. For another model: `MODEL=yolo11n.pt bash setup_jetson.sh` builds its engine |
 | `reid` / `reid_threshold` | `true` / `-1` (0.65) | re-identification of returning people; lower the threshold if returning people get new IDs, raise it if two people get mixed up |
 | `min_hits` | `3` | frames in a row before someone gets an ID |
 | `stale_timeout` | `3.0` | seconds out of view before `left` is reported (they are still recognized later) |
 | `show_window` | `auto` | OpenCV window if a monitor is attached |
 | `web` / `web_port` | `true` / `8080` | web dashboard |
-| `log_csv` | off | CSV of every detection and event, e.g. `log_csv:=~/flight1.csv` |
-| `localhost_only` | `false` | `true` hides the topics from other computers |
+| `log_csv` | off | CSV of every detection and event, e.g. `log_csv:=/home/$USER/flight1.csv` |
 
-**Speed tips:** run `sudo jetson_clocks` after boot (or `setup_jetson.sh --max-power` once), and watch
-the GPU with `jtop` (`sudo pip install jetson-stats`). Booting without the desktop
-(`sudo systemctl set-default multi-user.target`) frees about 0.8 GB of RAM on the 8 GB board. The node
-logs the time each stage takes every 5 seconds, and `/perception/status` has the frame rate.
+**Speed:** the node logs the time each stage takes every 5 seconds, and `/perception/status` has the frame
+rate. The Jetson's power mode (`nvpmodel`, `jetson_clocks`) is the professor's setting, so we don't touch
+it; if it is slow, check `jtop` and ask whether the fastest mode can be used for flights.
 
 **Troubleshooting**
 
-- *`zed_wrapper not found`*: open a new terminal after setup (the alias sources `~/zed_ws/install/setup.bash`).
-- *No images*: the node lists the image topics that exist. ZED wrappers older than 5.1 name the color topic
-  `rgb/image_rect_color`: add `camera_topic:=/zed/zed_node/rgb/image_rect_color`.
+- *"Looking for the ZED's color image topic..."* and then a list of image topics: the ZED isn't publishing
+  (or under an unusual name: pass it with `camera_topic:=...`).
+- *"No ZED running... zed_wrapper wasn't found"*: start the ZED the way it is normally started on this
+  Jetson, or tell setup where the wrapper workspace is (`ZED_WS=/path bash setup_jetson.sh`).
 - *"No TensorRT engine" in the log*: it runs on PyTorch instead (slower); run `bash setup_jetson.sh` again.
 - *Re-ID uses "clothing colors"*: the OSNet weights could not be downloaded (Google Drive); see the setup output.
+- */perception/detections missing, "vision_msgs is not installed"*: setup couldn't build it; everything else works.
 
-> Not yet tested on the real Jetson: everything above was tested on an x86 Linux machine with real ROS 2
-> Humble and a simulated ZED stream (same topics, encodings and depth format as the wrapper), and on recorded
-> pedestrian video. The Jetson-specific steps (ZED SDK, PyTorch for Jetson, TensorRT export) follow
-> NVIDIA's, Stereolabs' and Ultralytics' instructions and the mapping team's working Jetson setup.
+> Not yet tested on the real Jetson. Tested on an x86 Linux machine with real ROS 2 Humble: a simulated
+> ZED stream (same encodings and depth format as the wrapper; under `/zed/` with the new topic names and
+> under `/zed2i/` with the old ones), an already-running camera being detected, the setup script against a
+> simulated "already set up" Jetson, and recorded pedestrian video.
 
 ## Detection and tracking quality
 
