@@ -1,6 +1,7 @@
 """
-Real ZED camera on a laptop (no NVIDIA GPU needed) -> YOLO + ByteTrack node, with the distance
-to each person from the ZED's depth.
+Real ZED camera on a laptop (no NVIDIA GPU needed) -> perception node (YOLO, BoT-SORT,
+re-identification), with the distance to each person from the ZED's depth. On the Jetson, use
+jetson.launch.py instead (the ZED SDK computes depth on the GPU there).
 
 The camera is read by zed_usb_publisher.py from another team's repo,
 https://github.com/ArnavSingh121/Proj_1 (folder zed_usb/), which is not part of this repo:
@@ -85,7 +86,7 @@ def launch_setup(context):
             emulate_tty=True,
         ),
 
-        # ---- YOLO + ByteTrack node on the ZED topics (runs with the venv's Python) ----
+        # ---- Perception node on the ZED topics (runs with the venv's Python) ----
         ExecuteProcess(
             cmd=[VENV_PYTHON, YOLO_NODE, "--ros-args",
                  "-p", f"camera_topic:={RGB_TOPIC}",
@@ -98,14 +99,17 @@ def launch_setup(context):
                  "-p", ["imgsz:=", LaunchConfiguration("imgsz")],
                  # Handheld camera: BoT-SORT compensates for the camera's own motion; weak
                  # detections keep partly hidden people tracked; an ID only after 3 frames in a row.
-                 "-p", f"tracker:={os.path.join(HERE, 'botsort_zed.yaml')}",
+                 # Same tracker settings as the Jetson (botsort_jetson.yaml).
+                 "-p", f"tracker:={os.path.join(HERE, 'botsort_jetson.yaml')}",
+                 "-p", "device:=auto",
                  "-p", "conf:=0.1",
                  "-p", ["min_hits:=", LaunchConfiguration("min_hits")],
                  # Re-identification: recognize returning people by appearance, no time limit.
                  "-p", ["reid:=", LaunchConfiguration("reid")],
                  "-p", ["reid_threshold:=", LaunchConfiguration("reid_threshold")],
                  "-p", ["stale_timeout:=", stale_timeout],
-                 "-p", ["show_window:=", show_window]],
+                 "-p", ["show_window:=", show_window],
+                 "-p", ["web_port:=", LaunchConfiguration("web_port")]],
             # yolov8n.pt is loaded from the repo folder (setup_zed.sh downloads it there), so no
             # internet is needed when this runs.
             cwd=HERE,
@@ -149,6 +153,8 @@ def generate_launch_description():
                               description="Frames in a row a person must be tracked before getting an ID"),
         DeclareLaunchArgument("show_window", default_value="true",
                               description="Show the OpenCV window with boxes, IDs and distances"),
+        DeclareLaunchArgument("web_port", default_value="8080",
+                              description="Web dashboard port (open http://localhost:8080); 0 = off"),
         DeclareLaunchArgument("record", default_value="false",
                               description="Record the ZED color + depth images and /rosout with rosbag2"),
         DeclareLaunchArgument("bag_name", default_value="zed_tracking_test",

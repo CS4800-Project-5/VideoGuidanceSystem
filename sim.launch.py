@@ -54,7 +54,7 @@ def yolo_node(context):
     args = ["-p", f"stale_timeout:={LaunchConfiguration('stale_timeout').perform(context)}",
             "-p", f"show_window:={LaunchConfiguration('show_window').perform(context)}"]
     if tracker == "botsort":
-        # botsort_sim.yaml: botsort_zed.yaml, but it starts tracking at 25% confidence instead
+        # botsort_sim.yaml: like botsort_jetson.yaml (the ZED's settings), but it starts tracking at 25% confidence instead
         # of 40%, because YOLO is less confident about the rendered person.
         args += ["-p", f"tracker:={os.path.join(HERE, 'botsort_sim.yaml')}",
                  "-p", "conf:=0.1",

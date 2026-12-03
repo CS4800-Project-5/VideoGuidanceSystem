@@ -1,0 +1,26 @@
+# BoT-SORT settings for the real ZED camera (Jetson, and zed-demo on a laptop) and run_video.py.
+# Docs: https://docs.ultralytics.com/modes/track
+#
+# The node drives this tracker itself (tracking.py): YOLO's boxes are cleaned of duplicates first,
+# and on a GPU every box comes with an OSNet appearance feature, so BoT-SORT matches people by how
+# they look as well as where they are (with_reid and model are set by the node, not here).
+
+tracker_type: botsort
+track_high_thresh: 0.3 # detections at least this confident are matched first
+track_low_thresh: 0.1 # weaker ones only keep existing tracks alive (partly hidden people)
+new_track_thresh: 0.45 # a new track needs a fairly confident detection: fewer false IDs
+# Processed frames a lost track is kept. The node replaces this with stale_timeout x the measured
+# FPS, so change stale_timeout, not this value.
+track_buffer: 60
+match_thresh: 0.8 # association cost threshold (higher = more lenient)
+fuse_score: True # weigh IoU by detection confidence
+
+# BoT-SORT specifics
+# Compensates for the camera's own motion (drone, handheld) from the background's optical flow.
+gmc_method: sparseOptFlow # sparseOptFlow | orb | sift | ecc | none
+# Appearance is only used for a track and a box that overlap at least this much (IoU)...
+proximity_thresh: 0.5
+# ...and look alike: cosine similarity of the OSNet features above 1 - 2 x (1 - 0.75) = 0.5.
+appearance_thresh: 0.75
+with_reid: False # set by the node (tracking.py)
+model: auto # features come from the node's OSNet model
