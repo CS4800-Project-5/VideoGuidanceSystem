@@ -1,244 +1,258 @@
 #!/usr/bin/env bash
-# One-time setup on the drone's Jetson Orin Nano (JetPack 6 = Ubuntu 22.04) with a ZED camera.
-# Needs internet and asks for your password. Safe to re-run: every step is skipped if done already.
+# Prepares this repo to run on a Jetson that is ALREADY set up and used for other work (the
+# professor's): ROS 2, the ZED SDK and the ZED ROS 2 wrapper are expected to be installed.
 #
-#   bash setup_jetson.sh              install everything
-#   bash setup_jetson.sh --check      only report what is installed / missing
-#   bash setup_jetson.sh --autostart  also start the perception stack at every boot (systemd)
-#   bash setup_jetson.sh --max-power  also switch the Jetson to its fastest power mode
+#   bash setup_jetson.sh           prepare (needs internet the first time)
+#   bash setup_jetson.sh --check   only report what is there and what is missing; changes nothing
 #
-# Installs: ROS 2 Humble (base) + cv_bridge + vision_msgs + rosbag2, the ZED SDK and the ZED ROS 2
-# wrapper (in ~/zed_ws, shared with the mapping team's ArnavSingh121/Proj_1 setup), PyTorch built
-# for Jetson, Ultralytics, a TensorRT engine of the YOLO model, the OSNet re-ID weights, and the
-# `jetson-demo` command. The ZED SDK / wrapper steps follow Proj_1's jetson/install.sh.
+# What it does NOT do: no sudo, no apt, no ZED SDK or wrapper installs, no changes to the power mode,
+# boot services, ~/.bashrc or anything system-wide. Everything it adds stays inside this folder:
+#   .venv/            Python environment for our code. It sees the Jetson's own ROS 2, TensorRT and
+#                     PyTorch, and only adds what is missing (Ultralytics etc.) without replacing them.
+#   .ros_ws/          only if vision_msgs is missing: built here from source, for our use only
+#   yolo11s*.pt/.engine, osnet_x0_5_msmt17.pth   model weights and the TensorRT engine
+#   .vgs_config       where ROS 2 and the ZED wrapper live, which ZED this is; read by run_jetson.sh
+# To undo everything: delete those files (or the whole folder).
 set -eo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-VENV="$HOME/yolo_ros2_env"
-ZED_WS="${ZED_WS:-$HOME/zed_ws}"
-ZED_REPO=https://github.com/stereolabs/zed-ros2-wrapper.git
+VENV="${VGS_VENV:-$HERE/.venv}"
+WS="$HERE/.ros_ws"
+CONFIG="$HERE/.vgs_config"
 MODEL="${MODEL:-yolo11s.pt}"
 IMGSZ="${IMGSZ:-640}"
 ULTRALYTICS="ultralytics==8.4.226"      # the version this code was tested with
 TORCH_INDEX="https://pypi.jetson-ai-lab.io/jp6/cu126"
-APT_PKGS="ros-humble-ros-base ros-humble-cv-bridge ros-humble-vision-msgs ros-humble-rosbag2 \
-  ros-humble-rosbag2-storage-default-plugins python3-colcon-common-extensions python3-rosdep \
-  python3-venv python3-pip zstd git curl build-essential"
 
-CHECK=0; AUTOSTART=0; MAXPOWER=0
-for a in "$@"; do
-  case "$a" in
-    --check) CHECK=1 ;;
-    --autostart) AUTOSTART=1 ;;
-    --max-power) MAXPOWER=1 ;;
-    *) echo "unknown option $a"; exit 2 ;;
-  esac
-done
+CHECK=0
+case "${1:-}" in
+  --check) CHECK=1 ;;
+  "") ;;
+  *) echo "usage: bash setup_jetson.sh [--check]"; exit 2 ;;
+esac
 
 step() { echo; echo "=== $* ==="; }
 ok() { printf '  ok       %s\n' "$1"; }
+info() { printf '  note     %s\n' "$1"; }
 missing() { printf '  MISSING  %s\n' "$1"; MISSING=1; }
-die() { echo "error: $*" >&2; exit 1; }
+die() { echo; echo "Stopped: $*" >&2; exit 1; }
+MISSING=0
 
-# ZED SDK + matching wrapper release for this L4T (same table as Proj_1's install.sh).
-zed_versions_for() {
-  case "$1" in
-    36.4) echo "5.5 v5.5.0" ;;
-    36.3) echo "5.2 v5.2.2" ;;
-    *) return 1 ;;
-  esac
-}
+# ---------------------------------------------------------------- what is on this Jetson
+step "This Jetson"
 L4T=""
-if [ -f /etc/nv_tegra_release ]; then
-  L4T=$(sed -nE 's/^# R([0-9]+) \(release\), REVISION: ([0-9]+)\..*/\1.\2/p' /etc/nv_tegra_release)
+[ -f /etc/nv_tegra_release ] && L4T=$(sed -nE 's/^# R([0-9]+) \(release\), REVISION: ([0-9]+)\..*/\1.\2/p' /etc/nv_tegra_release)
+if [ -n "$L4T" ]; then
+  ok "Jetson, L4T $L4T ($(lsb_release -ds 2>/dev/null || echo Linux))"
+elif [ "$CHECK" = 1 ]; then
+  missing "not a Jetson (no /etc/nv_tegra_release)"
+else
+  die "this is not a Jetson. On a laptop use setup_zed.sh."
 fi
-[ -n "$L4T" ] || die "not a Jetson (no /etc/nv_tegra_release). For a laptop use setup_zed.sh."
-versions=$(zed_versions_for "$L4T") || die "L4T $L4T is not supported: needs JetPack 6 (L4T 36.3 or 36.4)."
-read -r ZED_SDK ZED_TAG <<<"$versions"
-ZED_URL="https://download.stereolabs.com/zedsdk/$ZED_SDK/l4t$L4T/jetsons"
 
-installed_sdk() {
-  local h=/usr/local/zed/include/sl/Camera.hpp
-  [ -f "$h" ] || return 1
-  printf '%s.%s\n' "$(sed -nE 's/^#define ZED_SDK_MAJOR_VERSION ([0-9]+).*/\1/p' "$h")" \
-    "$(sed -nE 's/^#define ZED_SDK_MINOR_VERSION ([0-9]+).*/\1/p' "$h")"
+# ROS 2: a native install in /opt/ros (Humble on JetPack 6).
+ROS_SETUP=""
+for d in humble iron jazzy; do
+  [ -f "/opt/ros/$d/setup.bash" ] && { ROS_SETUP="/opt/ros/$d/setup.bash"; break; }
+done
+if [ -z "$ROS_SETUP" ]; then
+  missing "ROS 2 in /opt/ros (if ROS 2 runs in a Docker container here, this repo has to run in that container)"
+  [ "$CHECK" = 1 ] || die "no native ROS 2 found. Ask how ROS 2 is run on this Jetson."
+else
+  ok "ROS 2: $ROS_SETUP"
+fi
+DISTRO=$(basename "$(dirname "$ROS_SETUP")" 2>/dev/null || true)
+
+ros_python() {   # ros_python "<extra setup files>" <python args>: system python3 with ROS 2 sourced
+  local extra="$1"; shift
+  bash -c "source '$ROS_SETUP' >/dev/null 2>&1; for f in $extra; do source \"\$f\" >/dev/null 2>&1; done; python3 $*" 2>/dev/null
 }
-wrapper_built() { [ -f "$ZED_WS/install/zed_wrapper/share/zed_wrapper/package.xml" ]; }
-engine_file() { echo "$HERE/${MODEL%.pt}_${IMGSZ}_fp16.engine"; }
-torch_error() {   # prints nothing if PyTorch works on the GPU, else the error
-  "$VENV/bin/python" - <<'EOF' 2>&1 | tail -1 || true
+if [ -n "$ROS_SETUP" ]; then
+  if ros_python "" -c "'import rclpy'"; then ok "rclpy"; else missing "rclpy (ROS 2 Python)"; fi
+  if ros_python "" -c "'import cv_bridge'"; then ok "cv_bridge"; else missing "cv_bridge: ask for ros-$DISTRO-cv-bridge to be installed"; fi
+fi
+if python3 -c "import tensorrt" 2>/dev/null; then
+  ok "TensorRT $(python3 -c 'import tensorrt; print(tensorrt.__version__)')"
+else
+  info "TensorRT Python bindings not found: YOLO will run with PyTorch on the GPU (slower)"
+fi
+
+# ZED SDK (informational: the wrapper needs it, we don't call it directly).
+h=/usr/local/zed/include/sl/Camera.hpp
+if [ -f "$h" ]; then
+  ok "ZED SDK $(sed -nE 's/^#define ZED_SDK_MAJOR_VERSION ([0-9]+).*/\1/p' $h).$(sed -nE 's/^#define ZED_SDK_MINOR_VERSION ([0-9]+).*/\1/p' $h)"
+else
+  info "ZED SDK not found in /usr/local/zed"
+fi
+
+# ZED ROS 2 wrapper: look in the usual colcon workspaces on this Jetson.
+ZED_SETUP=""
+for ws in "${ZED_WS:-}" "$HOME/zed_ws" "$HOME/ros2_ws" "$HOME/colcon_ws" "$HOME/ws" "$HOME"/*_ws /opt/zed_ws /opt/ros2_ws; do
+  if [ -n "$ws" ] && [ -f "$ws/install/zed_wrapper/share/zed_wrapper/package.xml" ]; then
+    ZED_SETUP="$ws/install/setup.bash"; break
+  fi
+done
+if [ -z "$ZED_SETUP" ] && [ -n "$ROS_SETUP" ] && \
+   bash -c "source '$ROS_SETUP'; ros2 pkg prefix zed_wrapper" >/dev/null 2>&1; then
+  ZED_SETUP="(in the ROS 2 install)"
+fi
+if [ -n "$ZED_SETUP" ]; then
+  ok "ZED ROS 2 wrapper: $ZED_SETUP"
+else
+  info "ZED ROS 2 wrapper workspace not found (set ZED_WS=/path/to/workspace if it is elsewhere)."
+  info "  Without it, run_jetson.sh still works with a ZED started the usual way on this Jetson."
+fi
+
+# vision_msgs (for /perception/detections and /perception/tracks).
+VISION=""
+if [ -n "$ROS_SETUP" ]; then
+  if ros_python "" -c "'import vision_msgs'"; then
+    VISION="system"; ok "vision_msgs"
+  elif [ -f "$WS/install/setup.bash" ] && ros_python "$WS/install/setup.bash" -c "'import vision_msgs'"; then
+    VISION="local"; ok "vision_msgs (built in .ros_ws)"
+  else
+    info "vision_msgs not installed: setup builds it in .ros_ws (no sudo)"
+  fi
+fi
+
+# PyTorch: the Jetson's own, if it can use the GPU.
+torch_error() {   # nothing if PyTorch + torchvision work on the GPU with this python, else the error
+  "$1" - <<'EOF' 2>&1 | tail -1 || true
 import torch, torchvision
 assert torch.cuda.is_available(), "torch.cuda.is_available() is False"
 torchvision.ops.nms(torch.zeros((1, 4), device="cuda"), torch.zeros(1, device="cuda"), 0.5)
 EOF
 }
+SYS_TORCH=$(torch_error python3)
+if [ -z "$SYS_TORCH" ]; then
+  ok "PyTorch with CUDA (the Jetson's own: $(python3 -c 'import torch; print(torch.__version__)'))"
+else
+  info "the Jetson's own PyTorch can't be used ($SYS_TORCH): setup puts a Jetson build in .venv"
+fi
 
-# ---------------------------------------------------------------- --check
+# Our own files.
+if [ -x "$VENV/bin/python" ]; then ok "Python environment $VENV"; else missing "Python environment $VENV"; fi
+if [ -f "$HERE/${MODEL%.pt}_${IMGSZ}_fp16.engine" ]; then ok "TensorRT engine ${MODEL%.pt}_${IMGSZ}_fp16.engine"
+else missing "TensorRT engine for $MODEL (built by setup)"; fi
+if [ -s "$HERE/osnet_x0_5_msmt17.pth" ]; then ok "OSNet re-ID weights"; else missing "OSNet re-ID weights"; fi
+if [ -f "$CONFIG" ]; then ok "settings file .vgs_config"; else missing "settings file .vgs_config"; fi
+if [ -n "$ROS_SETUP" ]; then
+  running=$(timeout 10 bash -c "source '$ROS_SETUP' >/dev/null 2>&1; ros2 topic list" 2>/dev/null \
+    | grep -E "/(rgb/color/rect/image|rgb/image_rect_color)$" | head -1 || true)
+  [ -n "$running" ] && info "a ZED is publishing right now ($running): run_jetson.sh will use it"
+fi
+
 if [ "$CHECK" = 1 ]; then
-  MISSING=0
-  echo "Jetson L4T $L4T -> ZED SDK $ZED_SDK, ZED ROS 2 wrapper $ZED_TAG"
-  [ "$(lsb_release -rs 2>/dev/null)" = 22.04 ] && ok "Ubuntu 22.04" || missing "Ubuntu 22.04"
-  [ -d /usr/local/cuda ] && ok "CUDA" || missing "CUDA (sudo apt install nvidia-jetpack)"
-  for p in $APT_PKGS; do dpkg -s "$p" >/dev/null 2>&1 && ok "$p" || missing "$p"; done
-  sdk=$(installed_sdk || true)
-  [ "$sdk" = "$ZED_SDK" ] && ok "ZED SDK $sdk" || missing "ZED SDK $ZED_SDK (installed: ${sdk:-none})"
-  wrapper_built && ok "ZED ROS 2 wrapper in $ZED_WS" || missing "ZED ROS 2 wrapper in $ZED_WS"
-  [ -x "$VENV/bin/python" ] && ok "Python environment $VENV" || missing "Python environment $VENV"
-  if [ -x "$VENV/bin/python" ]; then
-    e=$(torch_error); [ -z "$e" ] && ok "PyTorch with CUDA" || missing "PyTorch with CUDA ($e)"
-    "$VENV/bin/python" -c "import ultralytics, tensorrt" 2>/dev/null && ok "Ultralytics + TensorRT" \
-      || missing "Ultralytics + TensorRT in $VENV"
-  fi
-  [ -f "$(engine_file)" ] && ok "TensorRT engine $(basename "$(engine_file)")" || missing "TensorRT engine $(engine_file)"
-  [ -s "$HERE/osnet_x0_5_msmt17.pth" ] && ok "OSNet re-ID weights" || missing "OSNet re-ID weights"
-  grep -q "^alias jetson-demo=" ~/.bashrc 2>/dev/null && ok "jetson-demo command" || missing "jetson-demo command"
   echo
-  [ "$MISSING" = 0 ] && echo "Everything is installed." || { echo "Run: bash setup_jetson.sh"; exit 1; }
+  if [ "$MISSING" = 0 ]; then echo "Ready: ./run_jetson.sh"
+  else echo "Run 'bash setup_jetson.sh' to add what is missing (only inside this folder)."; fi
   exit 0
 fi
 
-[ "$(uname -m)" = aarch64 ] || die "expected an arm64 Jetson, got $(uname -m)"
-[ "$(lsb_release -rs)" = 22.04 ] || die "expected Ubuntu 22.04 (JetPack 6), got $(lsb_release -ds)"
-echo "Jetson L4T $L4T -> ZED SDK $ZED_SDK, ZED ROS 2 wrapper $ZED_TAG"
-sudo -v
-
-# ---------------------------------------------------------------- ZED model
-step "ZED camera model"
-ZED_MODEL="${ZED_MODEL:-$(sed -nE "s/^export ZED_MODEL=(.*)$/\1/p" ~/.bashrc 2>/dev/null | tail -1)}"
-if [ -z "$ZED_MODEL" ]; then
-  guess=""
-  usb=$(lsusb 2>/dev/null | grep -i "2b03:" || true)
-  case "$usb" in
-    *"ZED 2i"*|*"ZED-2i"*) guess=zed2i ;;
-    *"ZED 2"*|*"ZED-2"*) guess=zed2 ;;
-    *"ZED-M"*|*"ZED Mini"*|*"ZED M"*) guess=zedm ;;
-    *ZED*) guess=zed ;;
-  esac
-  [ -n "$usb" ] && echo "Found on USB: $usb"
-  read -r -p "Which ZED is it? (zed, zedm, zed2, zed2i, zedx, zedxm)${guess:+ [$guess]}: " ZED_MODEL
-  ZED_MODEL="${ZED_MODEL:-$guess}"
+# ---------------------------------------------------------------- Python environment
+step "Python environment ($VENV)"
+if [ ! -x "$VENV/bin/python" ]; then
+  # --system-site-packages: sees the Jetson's ROS 2, cv_bridge, TensorRT, OpenCV and PyTorch.
+  if ! python3 -m venv --system-site-packages "$VENV" 2>/dev/null; then
+    # python3-venv (ensurepip) is not installed, and we don't use sudo: a venv without pip, then pip.
+    rm -rf "$VENV"
+    python3 -m venv --system-site-packages --without-pip "$VENV"
+    curl -fsSL https://bootstrap.pypa.io/get-pip.py | "$VENV/bin/python" - -q
+  fi
 fi
-case "$ZED_MODEL" in zed|zedm|zed2|zed2i|zedx|zedxm|zedxonegs|zedxone4k|virtual) ;; *) die "unknown ZED model '$ZED_MODEL'";; esac
-sed -i '/^export ZED_MODEL=/d' ~/.bashrc
-echo "export ZED_MODEL=$ZED_MODEL" >> ~/.bashrc
-echo "ok: $ZED_MODEL (change later with: jetson-demo camera_model:=<model>)"
-
-# ---------------------------------------------------------------- ROS 2
-step "ROS 2 Humble and packages"
-if ! dpkg -s ros2-apt-source >/dev/null 2>&1 && [ ! -f /etc/apt/sources.list.d/ros2.list ]; then
-  sudo apt-get update && sudo apt-get install -y curl software-properties-common
-  sudo add-apt-repository -y universe
-  ver=$(curl -s https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest \
-    | grep -F tag_name | awk -F'"' '{print $4}')
-  curl -fL -o /tmp/ros2-apt-source.deb \
-    "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ver}/ros2-apt-source_${ver}.$(lsb_release -cs)_all.deb"
-  sudo dpkg -i /tmp/ros2-apt-source.deb
-fi
-need=()
-for p in $APT_PKGS; do dpkg -s "$p" >/dev/null 2>&1 || need+=("$p"); done
-if [ ${#need[@]} -gt 0 ]; then
-  sudo apt-get update
-  sudo apt-get install -y "${need[@]}"
-fi
-[ -d /usr/local/cuda ] || sudo apt-get install -y nvidia-jetpack
-# TensorRT's Python bindings come with JetPack; the venv sees them via --system-site-packages.
-python3 -c "import tensorrt" 2>/dev/null || sudo apt-get install -y python3-libnvinfer
-[ -f /etc/ros/rosdep/sources.list.d/20-default.list ] || sudo rosdep init
-rosdep update >/dev/null
+PIP="$VENV/bin/python -m pip"
+$PIP install -q --upgrade pip
+CONSTRAINTS="$VENV/constraints.txt"
+echo "numpy<2" > "$CONSTRAINTS"   # ROS 2 Humble's cv_bridge is built against NumPy 1
 echo "ok"
 
-# ---------------------------------------------------------------- ZED SDK + wrapper
-step "ZED SDK $ZED_SDK"
-# Keeps the AI module (all SDK 5 depth modes are neural) and the tools (ZED_Explorer, ZED_Diagnostic).
-if [ "$(installed_sdk || true)" = "$ZED_SDK" ]; then
-  echo "already installed"
+step "PyTorch"
+if [ -z "$(torch_error "$VENV/bin/python")" ]; then
+  echo "ok: using PyTorch $("$VENV/bin/python" -c 'import torch; print(torch.__version__)') with CUDA"
+elif "$VENV/bin/python" -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
+  # PyTorch works but torchvision is missing: add the matching Jetson build, without touching torch.
+  tv=$("$VENV/bin/python" -c "import torch; m=int(torch.__version__.split('.')[1]); print(f'0.{m + 15}')")
+  $PIP install --no-deps "torchvision==$tv.*" --index-url "$TORCH_INDEX" \
+    || echo "Could not install torchvision $tv from $TORCH_INDEX"
 else
-  run="$HOME/Downloads/ZED_SDK_L4T${L4T}_v${ZED_SDK}.zstd.run"
-  mkdir -p "$HOME/Downloads"
-  [ -f "$run" ] || curl -fL -o "$run" "$ZED_URL"
-  chmod +x "$run"
-  "$run" -- silent skip_python skip_hub
+  $PIP install -c "$CONSTRAINTS" "torch==2.8.0" "torchvision==0.23.0" --index-url "$TORCH_INDEX" \
+    || echo "Could not install PyTorch for Jetson from $TORCH_INDEX (internet?)"
 fi
-
-step "ZED ROS 2 wrapper $ZED_TAG in $ZED_WS"
-mkdir -p "$ZED_WS/src"
-if [ ! -d "$ZED_WS/src/zed-ros2-wrapper" ]; then
-  git clone --depth 1 --branch "$ZED_TAG" "$ZED_REPO" "$ZED_WS/src/zed-ros2-wrapper"
-fi
-if wrapper_built; then
-  echo "already built"
-else
-  # shellcheck disable=SC1091
-  source /opt/ros/humble/setup.bash
-  (cd "$ZED_WS" && rosdep install --from-paths src --ignore-src -r -y --rosdistro humble)
-  # About 3 GB of RAM per compile job: an 8 GB Orin Nano builds 2 at a time instead of running out.
-  jobs=$(( $(free -g | awk '/^Mem:/{print $2}') / 3 )); [ "$jobs" -ge 1 ] || jobs=1
-  (cd "$ZED_WS" && MAKEFLAGS="-j$jobs" colcon build --symlink-install --packages-up-to zed_wrapper \
-    --parallel-workers 1 --cmake-args=-DCMAKE_BUILD_TYPE=Release)
-fi
-
-# ---------------------------------------------------------------- Python + PyTorch
-step "Python environment ($VENV) with PyTorch for Jetson"
-if [ ! -x "$VENV/bin/python" ]; then
-  # --system-site-packages: sees ROS 2 (rclpy, cv_bridge) and JetPack's TensorRT.
-  python3 -m venv --system-site-packages "$VENV"
-fi
-"$VENV/bin/pip" install -q --upgrade pip
-if "$VENV/bin/python" -c "import torch" 2>/dev/null && [ -z "$(torch_error)" ]; then
-  echo "PyTorch with CUDA already works"
-else
-  # A CPU-only torch from PyPI (e.g. pulled in by ultralytics) must go first.
-  "$VENV/bin/pip" uninstall -y -q torch torchvision 2>/dev/null || true
-  "$VENV/bin/pip" install "torch==2.8.0" "torchvision==0.23.0" --index-url "$TORCH_INDEX"
-fi
-err=$(torch_error)
-if [[ "$err" == *libcudss* ]]; then
-  echo "Installing cuDSS (PyTorch for Jetson needs it; steps from the Ultralytics Jetson guide)"
-  deb=/tmp/cudss-local-tegra-repo-ubuntu2204-0.7.1_0.7.1-1_arm64.deb
-  curl -fL -o "$deb" https://developer.download.nvidia.com/compute/cudss/0.7.1/local_installers/cudss-local-tegra-repo-ubuntu2204-0.7.1_0.7.1-1_arm64.deb
-  sudo dpkg -i "$deb"
-  sudo cp /var/cudss-local-tegra-repo-ubuntu2204-0.7.1/cudss-*-keyring.gpg /usr/share/keyrings/
-  sudo apt-get update && sudo apt-get -y install cudss
-  err=$(torch_error)
-fi
-if [[ "$err" == *libcusparseLt* ]]; then
-  echo "Installing cuSPARSELt (PyTorch for Jetson needs it; NVIDIA's PyTorch-for-Jetson prerequisite)"
-  name=libcusparse_lt-linux-sbsa-0.5.2.1-archive
-  (cd /tmp && curl -fL -O "https://developer.download.nvidia.com/compute/cusparselt/redist/libcusparse_lt/linux-sbsa/$name.tar.xz" \
-     && tar xf "$name.tar.xz" && sudo cp -a "$name"/include/* /usr/local/cuda/include/ \
-     && sudo cp -a "$name"/lib/* /usr/local/cuda/lib64/ && sudo ldconfig)
-  err=$(torch_error)
-fi
+err=$(torch_error "$VENV/bin/python")
 if [ -n "$err" ]; then
-  echo "PyTorch does not work on the GPU: $err"
-  echo "Trying the PyTorch wheels from the Ultralytics Jetson guide instead."
-  "$VENV/bin/pip" uninstall -y -q torch torchvision || true
-  "$VENV/bin/pip" install \
-    https://github.com/ultralytics/assets/releases/download/v0.0.0/torch-2.10.0-cp310-cp310-linux_aarch64.whl \
-    https://github.com/ultralytics/assets/releases/download/v0.0.0/torchvision-0.25.0-cp310-cp310-linux_aarch64.whl
-  err=$(torch_error)
-  [ -z "$err" ] || die "PyTorch still can't use the GPU ($err). See https://docs.ultralytics.com/guides/nvidia-jetson/"
+  echo "PyTorch can't use the GPU: $err"
+  case "$err" in
+    *libcudss*) echo "The Jetson is missing NVIDIA's cuDSS library, which an admin (sudo) has to install once:"
+                echo "  https://docs.ultralytics.com/guides/nvidia-jetson/ (cuDSS step)" ;;
+    *libcusparseLt*) echo "The Jetson is missing NVIDIA's cuSPARSELt library, which an admin (sudo) has to install once:"
+                echo "  https://docs.nvidia.com/deeplearning/frameworks/install-pytorch-jetson-platform/ (prerequisites)" ;;
+  esac
+  die "PyTorch with CUDA is required. Nothing outside this folder was changed."
 fi
-echo "ok: PyTorch $("$VENV/bin/python" -c 'import torch; print(torch.__version__)') with CUDA"
 
 step "Ultralytics and the other Python packages"
-# numpy<2: ROS 2 Humble's cv_bridge is built against NumPy 1.
-"$VENV/bin/pip" install -q "$ULTRALYTICS" "numpy<2" "lap>=0.5.12" onnx onnxslim gdown
-# Ultralytics must not have swapped our CUDA PyTorch for a CPU one.
-[ -z "$(torch_error)" ] || die "installing Ultralytics replaced PyTorch; re-run this script"
-source /opt/ros/humble/setup.bash
-"$VENV/bin/python" -c "import rclpy, cv_bridge, ultralytics, tensorrt, cv2; print('ok: TensorRT', tensorrt.__version__)"
+# --no-deps, then its dependencies except torch / torchvision: pip must never swap the Jetson's
+# CUDA PyTorch for a CPU build from PyPI.
+$PIP install -q --no-deps "$ULTRALYTICS"
+deps=$("$VENV/bin/python" - <<'EOF'
+import re
+from importlib.metadata import requires
+out = []
+for r in requires("ultralytics") or []:
+    if "extra ==" in r:
+        continue
+    name = re.split(r"[ <>=!~;\[]", r, maxsplit=1)[0].lower()
+    if name in ("torch", "torchvision"):
+        continue
+    if name.startswith("opencv"):
+        try:
+            import cv2  # noqa: F401  the Jetson's own OpenCV is fine (often built with CUDA / GStreamer)
+            continue
+        except ImportError:
+            r = "opencv-python<4.11"   # the last versions that work with NumPy 1
+    out.append(r.split(";")[0].strip())
+print("\n".join(out))
+EOF
+)
+mapfile -t dep_list <<<"$deps"
+$PIP install -q -c "$CONSTRAINTS" "${dep_list[@]}" "lap>=0.5.12" onnx onnxslim gdown
+[ -z "$(torch_error "$VENV/bin/python")" ] || die "a package replaced PyTorch in .venv; delete .venv and run again"
+bash -c "source '$ROS_SETUP' >/dev/null 2>&1; '$VENV/bin/python' -c 'import rclpy, cv_bridge, ultralytics, cv2; print(\"ok: ultralytics\", ultralytics.__version__)'"
+
+# ---------------------------------------------------------------- vision_msgs
+if [ -z "$VISION" ]; then
+  step "vision_msgs (built in .ros_ws, for this repo only)"
+  if bash -c "source '$ROS_SETUP'; command -v colcon" >/dev/null 2>&1; then
+    mkdir -p "$WS/src"
+    [ -d "$WS/src/vision_msgs" ] || git clone -q --depth 1 --branch 4.1.1 \
+      https://github.com/ros-perception/vision_msgs.git "$WS/src/vision_msgs"
+    if (cd "$WS" && bash -c "source '$ROS_SETUP' && colcon build --packages-select vision_msgs \
+          --cmake-args -DBUILD_TESTING=OFF" > "$WS/build.log" 2>&1); then
+      echo "ok: built"
+      VISION="local"
+    else
+      echo "Could not build it (log: $WS/build.log). The node still runs; only /perception/detections"
+      echo "and /perception/tracks are off until ros-$DISTRO-vision-msgs is installed."
+    fi
+  else
+    echo "colcon is not installed, so vision_msgs can't be built here. The node still runs; only"
+    echo "/perception/detections and /perception/tracks are off until ros-$DISTRO-vision-msgs is installed."
+  fi
+fi
 
 # ---------------------------------------------------------------- models
-step "YOLO model $MODEL and its TensorRT engine (the first build takes 5-15 minutes)"
-engine=$(engine_file)
+step "YOLO model $MODEL and its TensorRT engine (the first build takes 5-15 minutes of GPU time)"
+engine="$HERE/${MODEL%.pt}_${IMGSZ}_fp16.engine"
 if [ -f "$engine" ]; then
-  echo "already built: $engine"
-else
+  echo "already built: $(basename "$engine")"
+elif "$VENV/bin/python" -c "import tensorrt" 2>/dev/null; then
   (cd "$HERE" && "$VENV/bin/python" -c "
 from detector import export_engine
 print('built', export_engine('$MODEL', $IMGSZ))
 ")
+else
+  (cd "$HERE" && "$VENV/bin/python" -c "from ultralytics import YOLO; YOLO('$MODEL')")
+  echo "No TensorRT Python bindings: YOLO runs with PyTorch on the GPU instead."
 fi
 
 step "Person re-identification model (OSNet, from torchreid's model zoo on Google Drive)"
@@ -260,33 +274,35 @@ print('ok: OSNet works on the GPU')
   echo "save it as $REID_WEIGHTS and run this script again."
 fi
 
-# ---------------------------------------------------------------- command + options
-step "jetson-demo command"
-LINE="alias jetson-demo='source /opt/ros/humble/setup.bash && source $ZED_WS/install/setup.bash && ros2 launch $HERE/jetson.launch.py'"
-sed -i '/^alias jetson-demo=/d' ~/.bashrc
-echo "$LINE" >> ~/.bashrc
-echo "Open a new terminal and type:  jetson-demo"
-
-if [ "$MAXPOWER" = 1 ]; then
-  step "Fastest power mode"
-  id=$(sed -nE 's/^< POWER_MODEL ID=([0-9]+) NAME=MAXN[^>]*>.*/\1/p' /etc/nvpmodel.conf | tail -1)
-  if [ -n "$id" ]; then
-    echo no | sudo nvpmodel -m "$id" || true
-    echo "Power mode $(sudo nvpmodel -q | head -1). If it asks for a reboot, reboot once."
-  else
-    echo "No MAXN power mode found in /etc/nvpmodel.conf; leaving the power mode as it is."
-  fi
+# ---------------------------------------------------------------- settings
+step "ZED model (only used if run_jetson.sh has to start the ZED itself)"
+ZED_MODEL="${ZED_MODEL:-$(sed -nE 's/^ZED_MODEL=(.*)$/\1/p' "$CONFIG" 2>/dev/null)}"
+if [ -z "$ZED_MODEL" ]; then
+  guess=""
+  usb=$(lsusb 2>/dev/null | grep -i "2b03:" || true)
+  case "$usb" in
+    *"ZED 2i"*|*"ZED-2i"*) guess=zed2i ;;
+    *"ZED 2"*|*"ZED-2"*) guess=zed2 ;;
+    *"ZED-M"*|*"ZED Mini"*|*"ZED M"*) guess=zedm ;;
+    *ZED*) guess=zed ;;
+  esac
+  [ -n "$usb" ] && echo "Found on USB: $usb"
+  read -r -p "Which ZED is it? (zed, zedm, zed2, zed2i, zedx, zedxm)${guess:+ [$guess]}: " ZED_MODEL
+  ZED_MODEL="${ZED_MODEL:-${guess:-zed2i}}"
 fi
-
-if [ "$AUTOSTART" = 1 ]; then
-  step "Start at boot (systemd service vgs-perception)"
-  sed -e "s|@USER@|$USER|g" -e "s|@HOME@|$HOME|g" -e "s|@REPO@|$HERE|g" -e "s|@ZED_MODEL@|$ZED_MODEL|g" \
-      -e "s|@ZED_WS@|$ZED_WS|g" "$HERE/vgs-perception.service" | sudo tee /etc/systemd/system/vgs-perception.service >/dev/null
-  sudo systemctl daemon-reload
-  sudo systemctl enable vgs-perception
-  echo "Enabled. Start now: sudo systemctl start vgs-perception    Logs: journalctl -u vgs-perception -f"
-fi
+[ "$ZED_SETUP" = "(in the ROS 2 install)" ] && ZED_SETUP=""
+EXTRA_SETUP=""
+[ "$VISION" = "local" ] && EXTRA_SETUP="$WS/install/setup.bash"
+cat > "$CONFIG" <<EOF
+# Written by setup_jetson.sh; read by run_jetson.sh. Safe to edit.
+ROS_SETUP=$ROS_SETUP
+ZED_SETUP=$ZED_SETUP
+EXTRA_SETUP=$EXTRA_SETUP
+VGS_VENV=$VENV
+ZED_MODEL=$ZED_MODEL
+EOF
+echo "ok: saved in .vgs_config"
 
 echo
-echo "Setup done. Check anytime with: bash setup_jetson.sh --check"
-echo "For speed, run 'sudo jetson_clocks' after each boot (or use --max-power once)."
+echo "Ready. Start with:   ./run_jetson.sh"
+echo "It uses the ZED if it is already running, and serves the web dashboard on port 8080."
