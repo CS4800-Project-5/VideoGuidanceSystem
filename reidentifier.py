@@ -26,8 +26,11 @@ import numpy as np
 class AppearanceExtractor(ABC):
     """Turns image crops of people into feature vectors."""
 
+    name = "appearance"
     # Similarity at or above which two crops count as the same person (see match()).
     default_threshold = 0.7
+    # True if features are unit vectors compared by cosine similarity (can be given to BoT-SORT).
+    cosine = False
 
     @abstractmethod
     def extract(self, crop):
@@ -43,6 +46,7 @@ class AppearanceExtractor(ABC):
 
 
 class ColorHistogramExtractor(AppearanceExtractor):
+    name = "clothing colors"
     """Hue/saturation histogram of the crop (Angel's): cheap on a CPU, and good at telling
     apart people in different clothes. Brightness is ignored so shadows and lighting changes
     matter less."""
@@ -69,23 +73,27 @@ class ColorHistogramExtractor(AppearanceExtractor):
 
 
 class OSNetExtractor(AppearanceExtractor):
+    name = "OSNet"
     """OSNet person re-identification network (osnet.py, from torchreid). Each crop becomes a
     512-number "appearance fingerprint" of the whole body (clothes, build, colors, carried items),
     trained so the same person seen from different angles and cameras gives similar numbers.
     Similarity is the cosine similarity of two fingerprints."""
 
     default_threshold = 0.65
+    cosine = True
 
     MEAN = np.array([0.485, 0.456, 0.406], np.float32)   # ImageNet normalization, as in training
     STD = np.array([0.229, 0.224, 0.225], np.float32)
 
-    def __init__(self, weights_path, variant="osnet_x0_5", device="cpu", min_height=40):
+    def __init__(self, weights_path, variant="osnet_x0_5", device="cpu", min_height=24, half=None):
         import torch
         import osnet
 
         self.torch = torch
         self.device = device
         self.min_height = min_height
+        # FP16 on a GPU (Jetson): about twice as fast, same matches.
+        self.half = device.startswith("cuda") if half is None else bool(half)
         self.model = getattr(osnet, variant)(num_classes=1, pretrained=False, loss="softmax")
         try:
             checkpoint = torch.load(weights_path, map_location="cpu", weights_only=True)
@@ -110,6 +118,8 @@ class OSNetExtractor(AppearanceExtractor):
         own.update(loaded)
         self.model.load_state_dict(own)
         self.model.eval().to(device)
+        if self.half:
+            self.model.half()
 
     def extract(self, crop):
         return self.extract_batch([crop])[0]
@@ -126,7 +136,10 @@ class OSNetExtractor(AppearanceExtractor):
         if not batch:
             return features
         with self.torch.no_grad():
-            out = self.model(self.torch.from_numpy(np.stack(batch)).to(self.device)).cpu().numpy()
+            tensor = self.torch.from_numpy(np.stack(batch)).to(self.device)
+            if self.half:
+                tensor = tensor.half()
+            out = self.model(tensor).float().cpu().numpy()
         out /= np.linalg.norm(out, axis=1, keepdims=True) + 1e-12
         for i, feature in zip(usable, out):
             features[i] = feature.astype(np.float32)
@@ -136,17 +149,18 @@ class OSNetExtractor(AppearanceExtractor):
         return float(np.dot(a, b))
 
 
-def make_extractor(weights_path, logger=None):
+def make_extractor(weights_path, logger=None, device="cpu"):
     """OSNet if its weights load, otherwise the color histogram (with a warning)."""
     try:
-        extractor = OSNetExtractor(weights_path)
+        extractor = OSNetExtractor(weights_path, device=device)
         if logger:
-            logger.info(f"Re-ID: OSNet appearance model loaded from {weights_path}")
+            logger.info(f"Re-ID: OSNet appearance model loaded from {weights_path} "
+                        f"({'GPU FP16' if extractor.half else device})")
         return extractor
     except Exception as error:
         if logger:
             logger.warn(f"Re-ID: OSNet not available ({error}); using clothing colors instead. "
-                        "Run setup_zed.sh (with internet) to download the OSNet weights.")
+                        "Run setup_jetson.sh / setup_zed.sh (with internet) to download the OSNet weights.")
         return ColorHistogramExtractor()
 
 
@@ -180,13 +194,16 @@ class ReIdentifier:
         sims = sorted((self.extractor.similarity(feature, f) for f in self.banks[person_id]), reverse=True)
         return float(np.mean(sims[:3]))
 
-    def match(self, queries, exclude=()):
+    def match(self, queries, exclude=(), candidates=None, threshold=None):
         """queries: {key: feature or None}. Returns {key: (person_id or None, best_score, best_id)}.
 
         One-to-one: each remembered person is given to at most one query, best scores first, and
-        people in `exclude` (in view right now) are never candidates.
+        people in `exclude` (in view right now) are never candidates. `candidates` limits the search
+        to those person IDs; `threshold` overrides self.threshold for this call.
         """
-        candidates = [p for p in self.banks if p not in exclude]
+        threshold = self.threshold if threshold is None else threshold
+        pool = self.banks if candidates is None else [p for p in candidates if p in self.banks]
+        candidates = [p for p in pool if p not in exclude and self.banks.get(p)]
         scored = {}
         for key, feature in queries.items():
             if feature is None or not candidates:
@@ -196,7 +213,7 @@ class ReIdentifier:
 
         result = {key: (None, s[0][0] if s else None, s[0][1] if s else None) for key, s in scored.items()}
         pairs = sorted(((s, key, p) for key, lst in scored.items() for s, p in lst
-                        if s >= self.threshold), reverse=True)
+                        if s >= threshold), reverse=True)
         taken_keys, taken_people = set(), set()
         for s, key, p in pairs:
             if key in taken_keys or p in taken_people:
@@ -212,7 +229,7 @@ class ReIdentifier:
 
     def add(self, person_id, feature, stamp):
         """Add an appearance sample for a person. Near-duplicates of an existing sample are
-        skipped so the bank keeps a variety of views; the oldest sample goes when it's full."""
+        skipped so the bank keeps a variety of views."""
         self.last_seen[person_id] = stamp
         if feature is None:
             return
@@ -221,10 +238,34 @@ class ReIdentifier:
             return
         bank.append(feature)
         if len(bank) > self.bank_size:
-            bank.pop(0)
+            # Full: drop the most redundant sample (the one most like another sample), so the bank
+            # keeps the widest variety of views instead of only the most recent ones.
+            redundancy = [max(self.extractor.similarity(f, g) for k, g in enumerate(bank) if k != i)
+                          for i, f in enumerate(bank[:-1])]
+            bank.pop(int(np.argmax(redundancy)))
 
     def seen(self, person_id, stamp):
         self.last_seen[person_id] = stamp
+
+    def has(self, person_id):
+        return bool(self.banks.get(person_id))
+
+    def samples(self, person_id):
+        return len(self.banks.get(person_id, ()))
+
+    def bank_mean(self, person_id):
+        return mean_feature(self.banks.get(person_id, []))
+
+    def merge(self, source_id, target_id, stamp):
+        """Move every sample of source_id into target_id (the same person, found out late)."""
+        for feature in self.banks.pop(source_id, []):
+            self.add(target_id, feature, stamp)
+        self.last_seen.pop(source_id, None)
+        self.last_seen[target_id] = stamp
+
+    def remove(self, person_id):
+        self.banks.pop(person_id, None)
+        self.last_seen.pop(person_id, None)
 
     def expire(self, stamp):
         """Forget people not seen for memory_seconds (only if memory_seconds > 0)."""

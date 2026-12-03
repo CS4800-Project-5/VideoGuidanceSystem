@@ -2,7 +2,7 @@
 
 **CS 4800 Software Engineering, Fall 2026, Project Team 5**
 
-A ROS 2 perception component for a simulated PX4 drone. It detects objects of interest in the drone's camera feed and keeps a consistent ID on each object as it moves, leaves the view, or is briefly hidden.
+A ROS 2 perception component for a PX4 drone. It detects people in the drone's camera feed and keeps a consistent ID on each person as they move, leave the view, are hidden, or come back later (recognized by appearance). It runs on the drone's Jetson Orin Nano with a ZED stereo camera (GPU, TensorRT, distance and 3D position from depth), on a laptop with the ZED over USB, and in the PX4 + Gazebo simulation.
 
 - **Repository:** https://github.com/CS4800-Project-5/VideoGuidanceSystem
 - **Project board:** _TODO: add the GitHub Projects / Jira board link_
@@ -29,67 +29,77 @@ The Product Owner and Scrum Master roles may rotate between sprints.
 
 ## Target hardware
 
-Development and testing happen in the PX4 + Gazebo simulation. The component is meant to run eventually on this hardware, as specified by the instructor:
-
 | Component | Details |
 | --- | --- |
 | Onboard computer | [NVIDIA Jetson Orin Nano Super Developer Kit](https://www.nvidia.com/en-us/autonomous-machines/embedded-systems/jetson-orin/nano-super-developer-kit/): ARM64 with an NVIDIA GPU; JetPack 6 is based on Ubuntu 22.04, which matches ROS 2 Humble |
 | Camera | Stereolabs ZED stereo camera (RGB + depth): [ZED SDK](https://www.stereolabs.com/developers/release) |
 | ROS 2 camera driver | [zed-ros2-wrapper](https://github.com/stereolabs/zed-ros2-wrapper) |
 
-The current code targets the simulation only. Before it can run on the hardware:
-
-- [x] Make the camera topic a ROS parameter (`camera_topic`) so it can subscribe to the ZED wrapper's image topic. Tested with the real ZED on a laptop, see [Real ZED camera on a laptop](#real-zed-camera-on-a-laptop).
-- [ ] Make the inference device a parameter (it is hardcoded to `cpu`) so YOLO can use the Jetson's GPU; consider a TensorRT export for speed.
-- [x] Make the OpenCV display window optional (`show_window:=false`), because the drone runs without a monitor.
-- [ ] Write and test Jetson setup steps. The x86 install in [Setup](#setup) does not apply: the Jetson needs NVIDIA's PyTorch builds, and the ZED SDK needs a real NVIDIA GPU, so it cannot be tested in a VM.
+See [Jetson Orin Nano + ZED (the drone)](#jetson-orin-nano--zed-the-drone) for setup and use. The same node also runs in the simulation and on a laptop.
 
 ## How it works
 
 ```
-PX4 SITL + Gazebo (x500_mono_cam)
-        │  camera image
-        ▼
-ros_gz_image image_bridge  ──►  /world/default/model/x500_mono_cam_0/link/camera_link/sensor/camera/image
+camera image (+ depth + camera_info)        ZED wrapper on the Jetson / zed_usb on a laptop / Gazebo
         │
         ▼
-yolo_camera_node.py
-  ├─ YOLOv8n detection (person class)
-  ├─ ByteTrack persistent IDs (bytetrack_occlusion.yaml)
-  ├─ Entry / exit / stale-track logic (stale_timeout param)
-  └─ OpenCV window with boxes, labels, confidences, IDs
+yolo_camera_node.py  (ROS 2 wrapper; processes the newest frame, never a backlog)
+  └─ pipeline.py
+       ├─ detector.py      YOLO person detection: TensorRT FP16 on the Jetson, CUDA or CPU elsewhere
+       ├─ geometry.py      removes duplicate boxes on one person (part-of-body boxes, merged boxes),
+       │                   using depth to keep people standing behind each other apart
+       ├─ reidentifier.py  OSNet appearance fingerprints (GPU, FP16)
+       ├─ tracking.py      BoT-SORT: motion + camera-motion compensation + appearance
+       └─ identity.py      stable person IDs 1, 2, 3...: re-identification with no time limit,
+                           late correction, drift guard; entered / left events
+        │
+        ├─► /perception/detections, /tracks (with 3D position), /track_events, /status, /image_annotated
+        └─► display.py: OpenCV window (visualizer.py) and web dashboard (web_ui.py, port 8080)
 ```
 
 | File | Purpose |
 | --- | --- |
-| `sim.launch.py` | One command that starts PX4 + Gazebo, the image bridge, the YOLO node, and optionally MAVROS, QGroundControl, a raw camera viewer, and rosbag recording. |
-| `yolo_camera_node.py` | ROS 2 node that detects and tracks objects and logs when objects enter or leave the view. |
-| `bytetrack_occlusion.yaml` | ByteTrack settings. `track_buffer` controls how long a hidden object keeps its ID. |
-| `scenario.py` | Repeatable Gazebo test scenarios (entry/exit and occlusion) driven by the `gz` CLI. |
-| `zed.launch.py` | The real ZED camera on a laptop: camera + YOLO node, with each person's distance. |
-| `setup_zed.sh` | One-time setup for `zed.launch.py`, and the `zed-demo` command. |
-| `compare_models.py` | Compares YOLO models and input sizes on a recorded rosbag. |
-| `reidentifier.py` | Re-identification: recognizes returning people by appearance, with no time limit. |
+| `jetson.launch.py` | **The drone:** ZED camera (ZED SDK, GPU depth) + perception node with TensorRT, web dashboard, optional rosbag. |
+| `setup_jetson.sh` | One-time Jetson setup: ROS 2, ZED SDK + wrapper, PyTorch for Jetson, TensorRT engine, OSNet weights, `jetson-demo` command, optional start-at-boot. |
+| `zed_params_vgs.yaml` | ZED wrapper settings for the perception node (640x360 color + neural depth, everything else off). |
+| `vgs-perception.service` | systemd service template for starting the stack at boot (`setup_jetson.sh --autostart`). |
+| `yolo_camera_node.py` | ROS 2 node: subscriptions, publishers, events, status. |
+| `pipeline.py` | The whole per-frame pipeline without ROS (detector, duplicate removal, tracker, identity, 3D positions). |
+| `detector.py` | YOLO on TensorRT / CUDA / CPU; builds TensorRT engines. |
+| `geometry.py` | Box math, torso depth, duplicate-box suppression. |
+| `tracking.py` | Drives Ultralytics' BoT-SORT / ByteTrack directly, with appearance features. |
+| `identity.py` | Stable person IDs, re-identification decisions, enter / leave events. |
+| `reidentifier.py` | Appearance models (OSNet, clothing colors) and the memory of what each person looks like. |
 | `osnet.py` | OSNet person re-identification network, from [torchreid](https://github.com/KaiyangZhou/deep-person-reid) (MIT). |
+| `visualizer.py`, `display.py`, `web_ui.py` | Operator display, OpenCV window with keyboard shortcuts, and the web dashboard. |
+| `run_video.py` | Runs the pipeline on a video file or webcam, without ROS: for testing and tuning on any computer. |
+| `botsort_jetson.yaml` | BoT-SORT settings for the real camera (Jetson and laptop). |
+| `sim.launch.py` | Starts PX4 + Gazebo, the image bridge, the node, and optionally MAVROS, QGroundControl, a raw camera viewer, and rosbag recording. |
+| `bytetrack_occlusion.yaml`, `botsort_sim.yaml` | Tracker settings for the simulation. |
+| `scenario.py` | Repeatable Gazebo test scenarios (entry/exit and occlusion) driven by the `gz` CLI. |
+| `zed.launch.py`, `setup_zed.sh` | The real ZED on a laptop without an NVIDIA GPU, and its setup (`zed-demo` command). |
+| `compare_models.py` | Compares YOLO models and input sizes on a recorded rosbag. |
+| `tracking_logger.py` | CSV log of detections and events (`log_csv:=path`). |
+| [`docs/ros_interfaces.md`](docs/ros_interfaces.md) | The published topics and message contents, for other teams. |
 
 ## Requirements status
 
 | Core requirement | Status |
 | --- | --- |
-| Accept simulated camera images through ROS 2 | ✅ Done |
-| Obtain UAV pose/state from PX4 through MAVROS | 🟡 MAVROS can be launched; the node does not use it yet |
-| Detect objects of specified target classes | 🟡 Person class only (`classes=[0]`); not yet configurable |
-| Bounding box, class label, and confidence per detection | 🟡 Shown in the visualization; not published |
-| Assign persistent IDs | ✅ ByteTrack |
-| Associate detections with existing tracks across frames | ✅ ByteTrack |
-| Handle objects entering and leaving the view | ✅ Logged as entry/exit events |
-| Handle temporary loss or occlusion | ✅ `track_buffer` keeps IDs through short occlusions |
+| Accept camera images through ROS 2 | ✅ Simulation, ZED on a laptop, ZED on the Jetson |
+| Obtain UAV pose/state from PX4 through MAVROS | 🟡 MAVROS can be launched in the simulation; the node does not use it yet |
+| Detect objects of specified target classes | ✅ People (the project's target class) |
+| Bounding box, class label, and confidence per detection | ✅ Published on `/perception/detections` and `/perception/tracks` |
+| Assign persistent IDs | ✅ BoT-SORT + identity layer, IDs numbered 1, 2, 3, ... |
+| Associate detections with existing tracks across frames | ✅ BoT-SORT with camera-motion compensation and appearance features |
+| Handle objects entering and leaving the view | ✅ `entered` / `left` events (log and `/perception/track_events`) |
+| Handle temporary loss or occlusion | ✅ Tracker memory = `stale_timeout`; after that, re-identification by appearance with no time limit |
 | Remove stale tracks after a configurable period | ✅ `stale_timeout` ROS parameter (default 3.0 s) |
-| Publish detections and tracks through documented ROS 2 interfaces | ❌ Not started |
-| Visualize boxes, classes, confidences, and IDs | ✅ OpenCV window |
-| Log detection and tracking results for analysis | 🟡 ROS logs + optional rosbag; no structured log yet |
-| Measure performance (accuracy, track continuity, latency, FPS) | ❌ Not started |
-| Automated tests with repeatable scenarios | 🟡 `scenario.py` drives scenarios; results are checked by hand |
+| Publish detections and tracks through documented ROS 2 interfaces | ✅ [`docs/ros_interfaces.md`](docs/ros_interfaces.md) |
+| Visualize boxes, classes, confidences, and IDs | ✅ OpenCV window, web dashboard, `/perception/image_annotated` |
+| Log detection and tracking results for analysis | ✅ CSV (`log_csv:=...`), ROS logs, rosbag (`record:=true`) |
+| Measure performance (accuracy, track continuity, latency, FPS) | 🟡 Live FPS and per-stage latency (`/perception/status`, logs); ID continuity measured offline on video (see [Detection and tracking quality](#detection-and-tracking-quality)) |
+| Automated tests with repeatable scenarios | 🟡 `tests/` checks duplicate removal and ID decisions automatically; `scenario.py` (Gazebo) and `run_video.py` (footage) are checked by hand |
 
 ## Setup
 
@@ -215,6 +225,118 @@ person gets no box, this shows whether YOLO missed them or the tracker filtered 
 
 Ctrl+C stops everything and closes the rosbag cleanly.
 
+## Jetson Orin Nano + ZED (the drone)
+
+`jetson.launch.py` runs everything on the drone's Jetson: the ZED SDK computes depth on the GPU, and
+the perception node runs YOLO as a TensorRT FP16 engine, BoT-SORT with OSNet appearance features, and
+re-identification, all on the GPU. Needs JetPack 6.1 / 6.2 (L4T 36.4) or 6.0 (L4T 36.3).
+
+**Setup, once, on the Jetson, with internet** (takes a while: it builds the ZED wrapper and a TensorRT engine):
+
+```bash
+cd ~/VideoGuidanceSystem
+bash setup_jetson.sh              # asks which ZED model you have
+bash setup_jetson.sh --check      # anytime: what is installed / missing
+```
+
+It installs ROS 2 Humble, the ZED SDK and the ZED ROS 2 wrapper (in `~/zed_ws`; the same versions and
+folder as the mapping team's [Proj_1 Jetson setup](https://github.com/ArnavSingh121/Proj_1/tree/main/jetson),
+so the two can share one Jetson), PyTorch built for Jetson (fixing its missing cuDSS / cuSPARSELt
+libraries if needed), Ultralytics, a TensorRT engine of `yolo11s.pt`, the OSNet weights, and the
+`jetson-demo` command. Options: `--max-power` switches to the fastest power mode; `--autostart`
+starts the stack at every boot (systemd service `vgs-perception`, logs: `journalctl -u vgs-perception -f`).
+
+**Run** (in a new terminal):
+
+```bash
+jetson-demo                                 # same as: ros2 launch ./jetson.launch.py
+jetson-demo start_camera:=false             # the ZED is already running (e.g. the mapping stack)
+jetson-demo camera_fps:=30                  # more frames per second (default 15)
+jetson-demo record:=true bag_name:=flight1  # also record camera, depth and results
+jetson-demo model:=yolo11n.pt               # faster, finds fewer far-away people
+```
+
+On start, the node prints the web dashboard's address. Open **http://&lt;jetson-ip&gt;:8080** on any
+laptop or phone on the same network: live video with IDs and distances, who is in view, everyone it
+remembers, and every enter / leave event. With a monitor attached, the OpenCV window opens too
+(keys: **H** help, **P** people list, **T** trails, **D** depth overlay, **R** top-down view,
+**S** snapshot, **F** fullscreen, **Q** quit). Other teams read the results from the
+[`/perception/*` topics](docs/ros_interfaces.md); `/perception/tracks` carries each person's 3D
+position in meters.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `camera_model` | saved by setup | `zed`, `zedm`, `zed2`, `zed2i`, `zedx`, `zedxm`, ... |
+| `start_camera` | `true` | `false` to use a ZED wrapper that is already running |
+| `camera_fps` | `15` | frames per second the ZED publishes (max 30) |
+| `model` / `imgsz` | `yolo11s.pt` / `640` | YOLO weights and input size; a matching TensorRT engine (`yolo11s_640_fp16.engine`) is used automatically. After changing them, build a new engine: `MODEL=yolo11n.pt bash setup_jetson.sh`, or `engine:=true` builds it on first start |
+| `reid` / `reid_threshold` | `true` / `-1` (0.65) | re-identification of returning people; lower the threshold if returning people get new IDs, raise it if two people get mixed up |
+| `min_hits` | `3` | frames in a row before someone gets an ID |
+| `stale_timeout` | `3.0` | seconds out of view before `left` is reported (they are still recognized later) |
+| `show_window` | `auto` | OpenCV window if a monitor is attached |
+| `web` / `web_port` | `true` / `8080` | web dashboard |
+| `log_csv` | off | CSV of every detection and event, e.g. `log_csv:=~/flight1.csv` |
+| `localhost_only` | `false` | `true` hides the topics from other computers |
+
+**Speed tips:** run `sudo jetson_clocks` after boot (or `setup_jetson.sh --max-power` once), and watch
+the GPU with `jtop` (`sudo pip install jetson-stats`). Booting without the desktop
+(`sudo systemctl set-default multi-user.target`) frees about 0.8 GB of RAM on the 8 GB board. The node
+logs the time each stage takes every 5 seconds, and `/perception/status` has the frame rate.
+
+**Troubleshooting**
+
+- *`zed_wrapper not found`*: open a new terminal after setup (the alias sources `~/zed_ws/install/setup.bash`).
+- *No images*: the node lists the image topics that exist. ZED wrappers older than 5.1 name the color topic
+  `rgb/image_rect_color`: add `camera_topic:=/zed/zed_node/rgb/image_rect_color`.
+- *"No TensorRT engine" in the log*: it runs on PyTorch instead (slower); run `bash setup_jetson.sh` again.
+- *Re-ID uses "clothing colors"*: the OSNet weights could not be downloaded (Google Drive); see the setup output.
+
+> Not yet tested on the real Jetson: everything above was tested on an x86 Linux machine with real ROS 2
+> Humble and a simulated ZED stream (same topics, encodings and depth format as the wrapper), and on recorded
+> pedestrian video. The Jetson-specific steps (ZED SDK, PyTorch for Jetson, TensorRT export) follow
+> NVIDIA's, Stereolabs' and Ultralytics' instructions and the mapping team's working Jetson setup.
+
+## Detection and tracking quality
+
+Two problems showed up with the real camera: a person who left and came back (or was missed for a few
+frames) often got a **new ID**, and a partly hidden person often got **two boxes** (and two IDs).
+
+**Duplicate boxes.** YOLO's own duplicate removal (NMS) only removes boxes that overlap a lot. A box on
+part of a person (upper body above a table, legs below a sign) or one box spanning two people overlaps
+the real box only a little, so both survive. `geometry.suppress_duplicates` removes a box that lies
+mostly inside another one, lines up with it like part of the same body, and (with the ZED) is at the
+same distance. The distance check keeps two real people apart when one stands behind the other.
+A track that still sits on top of someone who already has an ID never gets an ID itself.
+
+**Keeping IDs.** Several layers, from frame-to-frame up to "seen an hour ago":
+
+1. BoT-SORT gets an OSNet appearance feature for every box (on the GPU), so when two people cross, it
+   matches them by how they look as well as where its motion model expects them. It also compensates
+   for the camera's own motion, and remembers a hidden person for `stale_timeout` seconds at any frame rate.
+2. A new track is compared with everyone remembered who is not in view right now. It waits for a few
+   appearance samples (up to 0.7 s) before deciding, instead of deciding from one blurry first frame.
+3. A track that appears right where someone was lost a moment ago, at the same distance, is that person,
+   unless their appearance clearly says otherwise.
+4. Late correction: for 4 seconds after someone gets a new ID, their growing set of samples keeps being
+   compared with the people not in view; if it now clearly matches one, the new ID is merged into the old one.
+5. Drift guard: samples that suddenly don't look like the person (the tracker followed someone else after
+   a crossing) are kept out of their appearance memory, and the ID is corrected if someone else matches.
+
+**Measured** on OpenCV's `vtest.avi` (80 s of pedestrians crossing, partly hidden by a lamp post and a sign),
+comparing the previous node code on the `zed-camera` branch (run unchanged, with ROS mocked) to the new
+pipeline. Same model (`yolo11s.pt`), same settings, CPU, and clothing-color re-ID in both (the OSNet
+weights could not be downloaded in the test environment; with OSNet, re-ID should be better still):
+
+| Scenario | Previous code | New pipeline |
+| --- | --- | --- |
+| Normal (10 fps): different IDs given out | 30 | **24** |
+| Normal: frames with two boxes on one person | 4 | **0** |
+| Low frame rate (5 fps) + simulated drone shake: IDs given out | 42 | **34** |
+| Camera "leaves the room" for 12 s and comes back to the same people: returning people who got their old ID back | 8% | **50%** |
+| Same: new IDs given to people who had been seen before | 12 | **4** |
+
+Try it on your own footage, no ROS needed: `~/yolo_ros2_env/bin/python run_video.py clip.mp4`.
+
 ## Real ZED camera on a laptop
 
 `zed.launch.py` runs the node on the real Stereolabs ZED plugged into a laptop or VM, without an
@@ -265,7 +387,7 @@ Jetson). After longer they are logged as left and come back with a new ID.
 **Fewer duplicate IDs with a moving camera:** with a handheld camera at a few frames per second,
 ByteTrack loses people every time the camera moves and gives them new IDs (in a 30 s test, 65 IDs for
 about 12 people). The ZED launch therefore uses BoT-SORT with camera motion compensation
-([`botsort_zed.yaml`](botsort_zed.yaml)), passes weak detections to the tracker (`conf:=0.1`) so
+([`botsort_jetson.yaml`](botsort_jetson.yaml)), passes weak detections to the tracker (`conf:=0.1`) so
 partly hidden people stay tracked, and gives a person an ID only after 3 frames in a row
 (`min_hits`), so one-frame false detections don't use up IDs. IDs are numbered in order
 (1, 2, 3, ...); the tracker's own numbers skip every short-lived candidate. Same test: 23 IDs.
@@ -334,7 +456,9 @@ It prints people found per frame, average confidence and time per frame for each
 **Expect** a few frames per second: the CPU computes both the stereo depth and YOLO. Depth has holes
 on plain walls and ceilings.
 
-New node parameters (defaults keep the simulation behavior unchanged):
+`zed-demo` also serves the web dashboard at http://localhost:8080 (`web_port:=0` turns it off).
+
+Node parameters (defaults keep the simulation behavior unchanged; the Jetson launch uses the ZED values too):
 
 | Parameter | Default | ZED launch |
 | --- | --- | --- |
@@ -344,9 +468,16 @@ New node parameters (defaults keep the simulation behavior unchanged):
 | `process_every` | `3` | `1` |
 | `imgsz` | `320` | `640` |
 | `show_window` | `true` | `true` (`false` on the drone) |
-| `tracker` | `bytetrack_occlusion.yaml` | `botsort_zed.yaml` |
+| `tracker` | `bytetrack_occlusion.yaml` | `botsort_jetson.yaml` |
 | `conf` | `0.35` | `0.1` |
 | `min_hits` | `1` | `3` |
+| `device` | `auto` (GPU if PyTorch sees one) | `auto` |
+| `engine` | `auto` (TensorRT engine if built) | `auto` |
+| `reid` | `false` | `true` |
+| `tracker_reid` | `auto` (appearance in BoT-SORT on a GPU) | `auto` |
+| `dedup` | `true` (remove duplicate boxes) | `true` |
+| `web_port` | `0` (off) | `8080` |
+| `log_csv` | empty (off) | empty |
 
 ## Testing
 
@@ -362,6 +493,23 @@ python3 scenario.py all --hold 5.0
 
 - **entry_exit:** `Object entered` → `Object left` after the stale timeout → `Object entered` again on re-entry.
 - **occlusion:** the person keeps the **same ID** after the box moves away.
+
+**Automated tests** (duplicate-box removal and ID decisions; no camera, ROS or model needed):
+
+```bash
+~/yolo_ros2_env/bin/python tests/test_perception.py
+```
+
+**On recorded video, without ROS or a camera** (any computer; the same pipeline as the node):
+
+```bash
+~/yolo_ros2_env/bin/python run_video.py clip.mp4                       # window with the operator display
+~/yolo_ros2_env/bin/python run_video.py clip.mp4 --save out.mp4 --no-window
+~/yolo_ros2_env/bin/python run_video.py clip.mp4 --stride 3            # every 3rd frame: low frame rate test
+~/yolo_ros2_env/bin/python run_video.py 0 --web 8080                   # webcam, with the web dashboard
+```
+
+It prints every enter / leave event and, at the end, the number of different IDs and duplicate boxes removed.
 
 `--hold` must be longer than the node's `stale_timeout` for exit events to appear. The person model must be downloaded from Gazebo Fuel to `~/.gz/fuel/fuel.gazebosim.org/openrobotics/models/scrubs/2/model.sdf`.
 
