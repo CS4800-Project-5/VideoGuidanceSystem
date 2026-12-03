@@ -52,6 +52,11 @@ from pipeline import Pipeline, PipelineConfig  # noqa: E402
 # Default camera: the Gazebo simulation. The ZED launch files set camera_topic and depth_topic.
 CAMERA_TOPIC = "/world/default/model/x500_mono_cam_0/link/camera_link/sensor/camera/image"
 
+# camera_topic:=auto finds the ZED wrapper's color image under any camera name, for every wrapper
+# version: 5.1+ names it rgb/color/rect/image, older ones rgb/image_rect_color.
+COLOR_SUFFIXES = ["rgb/color/rect/image", "rgb/image_rect_color", "left/color/rect/image", "left/image_rect_color"]
+DEPTH_SUFFIX = "depth/depth_registered"
+
 TOPIC_DETECTIONS = "/perception/detections"
 TOPIC_TRACKS = "/perception/tracks"
 TOPIC_EVENTS = "/perception/track_events"
@@ -76,18 +81,20 @@ class YoloCameraNode(Node):
             self.declare_parameter(name, default, desc).value if desc else self.declare_parameter(name, default).value)
 
         # ---- Camera input ----
-        self.camera_topic = p("camera_topic", CAMERA_TOPIC)
+        # Color image. "auto" = find the ZED wrapper's color image, whatever the camera's name and
+        # the wrapper's version (for a ZED that someone else started).
+        self.want_camera = p("camera_topic", CAMERA_TOPIC)
         # Depth in meters, pixel-aligned with the color image (ZED: depth/depth_registered).
-        # Empty = no depth (the simulation camera): no distances.
-        self.depth_topic = p("depth_topic", "")
+        # Empty = no depth (the simulation camera): no distances. "auto" = next to the color image.
+        self.want_depth = p("depth_topic", "")
         # Camera calibration for 3D positions. "auto" = the camera_info next to camera_topic.
-        info_topic = p("camera_info_topic", "auto")
-        if info_topic == "auto":
-            info_topic = self.camera_topic.rsplit("/", 1)[0] + "/camera_info"
-        self.camera_info_topic = info_topic
+        self.want_info = p("camera_info_topic", "auto")
         # "sensor_data" (best effort) for Gazebo; "reliable" for the ZED, whose large images get
         # dropped whole over best effort between processes.
         camera_qos = p("camera_qos", "sensor_data")
+        self.camera_topic = None   # set once subscribed
+        self.depth_topic = ""
+        self.camera_info_topic = None
         # Process one out of every `process_every` frames (the sim's CPU-saving default is 3).
         self.process_every = max(1, int(p("process_every", 3)))
 
@@ -156,23 +163,67 @@ class YoloCameraNode(Node):
         self.frames_in = 0
 
         if camera_qos == "reliable":
-            qos = QoSProfile(depth=2, reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST)
+            self.qos = QoSProfile(depth=2, reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST)
         else:
-            qos = qos_profile_sensor_data
-        self.create_subscription(Image, self.camera_topic, self.on_color, qos)
-        if self.depth_topic:
-            self.create_subscription(Image, self.depth_topic, self.on_depth, qos)
-        self.create_subscription(CameraInfo, self.camera_info_topic, self.on_info, qos_profile_sensor_data)
+            self.qos = qos_profile_sensor_data
+        self.reid_on = cfg.reid
 
         self.last_status_log = time.monotonic()
         self.last_status_pub = 0.0
         self.last_annotated = 0.0
         self.waiting_logged = False
+        self.started = time.monotonic()
+        self.last_search_log = 0.0
+        if self.want_camera == "auto":
+            self.get_logger().info("Looking for the ZED's color image topic...")
+            self.search_timer = self.create_timer(1.0, self.find_camera)
+        else:
+            self.subscribe(self.want_camera, self._depth_next_to(self.want_camera, set()))
+
+    # ------------------------------------------------------------------ camera topics
+    def _depth_next_to(self, color_topic, topics):
+        if self.want_depth != "auto":
+            return self.want_depth
+        for suffix in COLOR_SUFFIXES:
+            if color_topic.endswith("/" + suffix):
+                depth = color_topic[: -len(suffix)] + DEPTH_SUFFIX
+                return depth if not topics or depth in topics else ""
+        return ""
+
+    def find_camera(self):
+        """camera_topic:=auto: subscribe to the first ZED color image that is being published."""
+        topics = {name for name, types in self.get_topic_names_and_types() if "sensor_msgs/msg/Image" in types}
+        for suffix in COLOR_SUFFIXES:
+            found = sorted((t for t in topics if t.endswith("/" + suffix)), key=lambda t: ("zed" not in t, t))
+            if found:
+                self.search_timer.cancel()
+                self.subscribe(found[0], self._depth_next_to(found[0], topics))
+                return
+        now = time.monotonic()
+        if now - self.started > 8 and now - self.last_search_log > 10:
+            self.last_search_log = now
+            others = sorted(t for t in topics if t != TOPIC_ANNOTATED)
+            self.get_logger().warn(
+                "No ZED color image topic yet. Is the camera running? "
+                + (f"Image topics that exist: {', '.join(others)} (pick one with camera_topic:=...)"
+                   if others else "No image topics exist at all."))
+
+    def subscribe(self, color_topic, depth_topic):
+        self.camera_topic = color_topic
+        self.depth_topic = depth_topic or ""
+        info = self.want_info
+        if info == "auto":
+            info = color_topic.rsplit("/", 1)[0] + "/camera_info"
+        self.camera_info_topic = info
+        self.create_subscription(Image, color_topic, self.on_color, self.qos)
+        if self.depth_topic:
+            self.create_subscription(Image, self.depth_topic, self.on_depth, self.qos)
+        self.create_subscription(CameraInfo, info, self.on_info, qos_profile_sensor_data)
         self.get_logger().info(
-            f"Perception node ready on {self.camera_topic}"
-            + (f", depth {self.depth_topic}" if self.depth_topic else "")
+            f"Perception node ready on {color_topic}"
+            + (f", depth {self.depth_topic}" if self.depth_topic else ", no depth (no distances)")
             + f". {self.pipeline.describe()}. People keep their ID for {self.stale_timeout:.1f}s out of view"
-            + (" (and are recognized by appearance after that)" if cfg.reid else "") + ".")
+            + (" (and are recognized by appearance after that)" if self.reid_on else "") + ".")
 
     # ------------------------------------------------------------------ callbacks
     def on_color(self, msg):
@@ -245,7 +296,8 @@ class YoloCameraNode(Node):
     def idle(self):
         now = time.monotonic()
         camera_ok = self.last_frame_wall is not None and now - self.last_frame_wall < 2.0
-        if self.last_frame_wall is None and not self.waiting_logged and now - self.last_status_log > 5:
+        if (self.camera_topic and self.last_frame_wall is None and not self.waiting_logged
+                and now - self.last_status_log > 5):
             images = sorted(name for name, types in self.get_topic_names_and_types()
                             if "sensor_msgs/msg/Image" in types and name != TOPIC_ANNOTATED)
             self.get_logger().warn(
@@ -261,6 +313,8 @@ class YoloCameraNode(Node):
         return self.display.idle(camera_ok=camera_ok, camera=self.camera_text(camera_ok))
 
     def camera_text(self, ok=True):
+        if not self.camera_topic:
+            return "looking for the camera"
         if not ok:
             return "no frames"
         return f"{self.camera_topic.split('/zed_node/')[-1] if '/zed_node/' in self.camera_topic else 'sim camera'}"
