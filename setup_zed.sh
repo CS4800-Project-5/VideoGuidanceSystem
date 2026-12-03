@@ -67,6 +67,8 @@ fi
 # lap: needed by ByteTrack. Ultralytics would otherwise try to download it the first time the
 # node runs, which fails without internet (e.g. in class).
 "$VENV/bin/pip" install -q "lap>=0.5.12" "numpy<2"
+# The Ultralytics version the perception code was tested with.
+"$VENV/bin/pip" install -q "ultralytics==8.4.226" "numpy<2"
 source /opt/ros/humble/setup.bash
 "$VENV/bin/python" -c "import rclpy, cv_bridge, ultralytics, lap, cv2; print('ok')"
 
@@ -76,7 +78,7 @@ from ultralytics import YOLO
 import numpy as np
 # yolov8n.pt: simulation default; yolo11s.pt: zed-demo default.
 for weights in ('yolov8n.pt', 'yolo11s.pt'):
-    for tracker in ('bytetrack_occlusion.yaml', 'botsort_zed.yaml'):
+    for tracker in ('bytetrack_occlusion.yaml', 'botsort_jetson.yaml'):
         YOLO(weights).track(np.zeros((376, 672, 3), np.uint8), persist=True,
                             tracker=tracker, verbose=False)
 print('ok: yolov8n.pt, yolo11s.pt and the trackers work')

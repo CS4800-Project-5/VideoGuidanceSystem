@@ -1,528 +1,419 @@
 #!/usr/bin/env python3
+"""ROS 2 perception node: detects people in the camera feed, gives each one a stable ID, recognizes
+people who come back, measures their distance with the ZED's depth, and publishes the results.
 
+    camera image (+ depth, + camera_info)  ->  pipeline.py  ->  /perception/* topics
+                                                            ->  OpenCV window and web dashboard
+
+Runs the same on the Jetson Orin Nano (TensorRT on the GPU, launched by jetson.launch.py), on a
+laptop with the ZED over USB (zed.launch.py) and in the Gazebo simulation (sim.launch.py). The
+parameter defaults keep the simulation's original behavior; the launch files set the rest.
+
+Published topics (docs/ros_interfaces.md has the message contents):
+    /perception/detections       vision_msgs/Detection2DArray  every person box after cleanup
+    /perception/tracks           vision_msgs/Detection2DArray  people with an ID, 3D position if depth
+    /perception/track_events     std_msgs/String (JSON)        someone entered / left the view
+    /perception/image_annotated  sensor_msgs/Image             the operator display (when subscribed)
+    /perception/status           std_msgs/String (JSON)        frame rate, latency, counts, once a second
+
+Processing runs in the main thread on the newest frame only (older frames are skipped rather than
+queued), so the output never lags behind the camera, however slow the computer is.
+"""
+
+import json
 import os
+import sys
+import threading
 import time
 
-import cv2
-import numpy as np
-import rclpy
-from cv_bridge import CvBridge
-from rcl_interfaces.msg import ParameterDescriptor
-from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import Image
-from ultralytics import YOLO
-
-from reidentifier import ReIdentifier, make_extractor, mean_feature
-
-
-# Default camera: the Gazebo simulation. zed.launch.py sets camera_topic and depth_topic
-# to the ZED's topics instead (same names as the ZED ROS 2 wrapper on the Jetson).
-CAMERA_TOPIC = (
-    "/world/default/model/x500_mono_cam_0/"
-    "link/camera_link/sensor/camera/image"
-)
-
 HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
 
-# The tracker config sits next to this file in the repo, so the path works on any machine.
-TRACKER_CONFIG = os.path.join(HERE, "bytetrack_occlusion.yaml")
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import rclpy  # noqa: E402
+from cv_bridge import CvBridge  # noqa: E402
+from rcl_interfaces.msg import ParameterDescriptor  # noqa: E402
+from rclpy.executors import SingleThreadedExecutor  # noqa: E402
+from rclpy.node import Node  # noqa: E402
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data  # noqa: E402
+from sensor_msgs.msg import CameraInfo, Image  # noqa: E402
+from std_msgs.msg import String  # noqa: E402
+
+try:
+    from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithPose
+    HAVE_VISION_MSGS = True
+except ImportError:   # sudo apt install ros-humble-vision-msgs
+    HAVE_VISION_MSGS = False
+
+from display import Display  # noqa: E402
+from pipeline import Pipeline, PipelineConfig  # noqa: E402
+
+# Default camera: the Gazebo simulation. The ZED launch files set camera_topic and depth_topic.
+CAMERA_TOPIC = "/world/default/model/x500_mono_cam_0/link/camera_link/sensor/camera/image"
+
+TOPIC_DETECTIONS = "/perception/detections"
+TOPIC_TRACKS = "/perception/tracks"
+TOPIC_EVENTS = "/perception/track_events"
+TOPIC_ANNOTATED = "/perception/image_annotated"
+TOPIC_STATUS = "/perception/status"
 
 
-def box_overlap(box, others):
-    """Largest IoU between a box and a list of other boxes (0 if none)."""
-    best = 0.0
-    x1, y1, x2, y2 = box
-    for ox1, oy1, ox2, oy2 in others:
-        iw, ih = min(x2, ox2) - max(x1, ox1), min(y2, oy2) - max(y1, oy1)
-        if iw <= 0 or ih <= 0:
-            continue
-        inter = iw * ih
-        best = max(best, inter / ((x2 - x1) * (y2 - y1) + (ox2 - ox1) * (oy2 - oy1) - inter))
-    return best
+def _key(stamp):
+    return (stamp.sec, stamp.nanosec)
 
 
-def person_distance(depth, box):
-    """Distance in meters to a person, from a depth image in meters that lines up with the color
-    image. Median over the torso (middle half of the box's width, 20-60% of its height), which
-    avoids the background around arms and legs. None if there is too little valid depth there
-    (stereo depth has holes)."""
-    rows, cols = depth.shape[:2]
-    x1, y1, x2, y2 = box
-    w, h = x2 - x1, y2 - y1
-    c1, c2 = int(max(0, x1 + 0.25 * w)), int(min(cols, x2 - 0.25 * w + 1))
-    r1, r2 = int(max(0, y1 + 0.2 * h)), int(min(rows, y1 + 0.6 * h + 1))
-    values = depth[r1:r2, c1:c2]
-    values = values[np.isfinite(values) & (values > 0)]
-    if values.size < 10:
-        return None
-    return float(np.median(values))
+def _seconds(stamp):
+    return stamp.sec + stamp.nanosec * 1e-9
 
 
 class YoloCameraNode(Node):
     def __init__(self):
         super().__init__("yolo_camera_node")
-
         self.bridge = CvBridge()
-        # YOLO weights: yolov8n.pt (smallest, fastest) by default. zed.launch.py uses yolo11s.pt,
-        # which finds far more small / far-away people at about twice the CPU time. A file name
-        # is looked up in the working directory (the repo folder) and downloaded there if missing.
-        self.model = YOLO(self.declare_parameter("model", "yolov8n.pt").value)
+        num = ParameterDescriptor(dynamic_typing=True)   # accept "5" as well as "5.0"
+        p = lambda name, default, desc=None: (   # noqa: E731
+            self.declare_parameter(name, default, desc).value if desc else self.declare_parameter(name, default).value)
 
         # ---- Camera input ----
-        self.camera_topic = self.declare_parameter("camera_topic", CAMERA_TOPIC).value
-        # Depth image in meters that lines up pixel for pixel with the camera image (the ZED's
-        # depth/depth_registered). Empty = no depth, no distances (the simulation camera).
-        self.depth_topic = self.declare_parameter("depth_topic", "").value
-        # "sensor_data" (best effort) for Gazebo; "reliable" for the ZED, whose ~1 MB images
-        # get dropped whole over best effort.
-        camera_qos = self.declare_parameter("camera_qos", "sensor_data").value
+        self.camera_topic = p("camera_topic", CAMERA_TOPIC)
+        # Depth in meters, pixel-aligned with the color image (ZED: depth/depth_registered).
+        # Empty = no depth (the simulation camera): no distances.
+        self.depth_topic = p("depth_topic", "")
+        # Camera calibration for 3D positions. "auto" = the camera_info next to camera_topic.
+        info_topic = p("camera_info_topic", "auto")
+        if info_topic == "auto":
+            info_topic = self.camera_topic.rsplit("/", 1)[0] + "/camera_info"
+        self.camera_info_topic = info_topic
+        # "sensor_data" (best effort) for Gazebo; "reliable" for the ZED, whose large images get
+        # dropped whole over best effort between processes.
+        camera_qos = p("camera_qos", "sensor_data")
+        # Process one out of every `process_every` frames (the sim's CPU-saving default is 3).
+        self.process_every = max(1, int(p("process_every", 3)))
 
-        # Run YOLO on one out of every `process_every` frames to reduce CPU usage.
-        self.process_every = max(1, int(self.declare_parameter("process_every", 3).value))
-        self.imgsz = int(self.declare_parameter("imgsz", 320).value)
-
-        # ---- Tracking ----
-        # Tracker settings file. zed.launch.py uses botsort_zed.yaml, which compensates for the
-        # camera itself moving (handheld, or on the drone).
-        self.tracker = self.declare_parameter("tracker", TRACKER_CONFIG).value
-        # Detections below this confidence are dropped before tracking. ByteTrack/BoT-SORT are
-        # designed to get weak detections too (down to track_low_thresh, 0.1): they use them only
-        # to keep following people they already track (e.g. partly hidden), and start new IDs
-        # only above new_track_thresh. The ZED launch passes 0.1.
-        self.conf = float(self.declare_parameter(
-            "conf", 0.35, ParameterDescriptor(dynamic_typing=True)).value)
-        # A person gets an ID only after being tracked in this many processed frames in a row,
-        # so detections that flicker for a frame or two don't use up IDs. IDs are numbered
-        # 1, 2, 3, ... in the order people are confirmed (the tracker's own numbers skip
-        # every short-lived candidate).
-        self.min_hits = max(1, int(self.declare_parameter("min_hits", 1).value))
-        self.display_ids = {}          # tracker id -> our id
-        self.hits = {}                 # tracker id -> processed frames tracked so far
-        self.next_display_id = 1
-
-        # ---- Re-identification (reidentifier.py) ----
-        # Remember what each person looks like, with no time limit, so someone who leaves the view
-        # (or the camera leaving the room) gets their old ID back when they are seen again.
-        # Off by default; zed.launch.py and sim-demo turn it on.
-        self.reid = None
-        if bool(self.declare_parameter("reid", False).value):
-            extractor = make_extractor(
-                self.declare_parameter("reid_model", os.path.join(HERE, "osnet_x0_5_msmt17.pth")).value,
-                self.get_logger(),
-            )
-            self.reid = ReIdentifier(
-                extractor,
-                # Similarity needed to count as the same person; -1 = the model's default
-                # (OSNet 0.65, clothing colors 0.7). Lower = fewer new IDs for returning people,
-                # but more risk of mixing up two people.
-                threshold=float(self.declare_parameter(
-                    "reid_threshold", -1.0, ParameterDescriptor(dynamic_typing=True)).value),
-                # Seconds to remember someone who is gone; 0 = for as long as the program runs.
-                memory_seconds=float(self.declare_parameter(
-                    "reid_memory", 0.0, ParameterDescriptor(dynamic_typing=True)).value),
-            )
-            # Add a new appearance sample of each person every this many processed frames.
-            self.reid_every = max(1, int(self.declare_parameter("reid_every", 5).value))
-        self.track_features = {}       # tracker id -> appearance samples while being confirmed
-        self.since_sample = {}         # tracker id -> processed frames since its last sample
-        self.reid_events = {}          # our id -> (how, similarity, closest id), this frame
-
-        # OpenCV window; false on the drone, which has no monitor.
-        self.show_window = bool(self.declare_parameter("show_window", True).value)
-        # Every this many seconds, log what each stage sees (YOLO -> tracker -> IDs), which shows
-        # where a person gets lost when they are visible but get no box. 0 turns it off.
-        self.status_period = float(self.declare_parameter(
-            "status_period", 5.0, ParameterDescriptor(dynamic_typing=True)).value)
-        self.last_status_wall = time.monotonic()
-        self.detections = (0, 0, 0.0)  # YOLO, last frame: people >= 25%, weaker ones, best confidence
-        # Runs right after YOLO and before the tracker (the tracker adds its own callback on the
-        # first track() call, after this one), so it sees YOLO's raw detections.
-        self.model.add_callback("on_predict_postprocess_end", self.count_detections)
-        self.frame_count = 0
-
-        # Entry/exit tracking state.
-        # A track is stale once it has not been seen for stale_timeout seconds.
-        # Time comes from the image timestamps, so it works the same in live
-        # sim and in rosbag replay, regardless of frame rate or frame skipping.
-        # dynamic_typing: accept "5" as well as "5.0" (ROS 2 would otherwise reject an integer).
-        self.stale_timeout = float(
-            self.declare_parameter(
-                "stale_timeout", 3.0, ParameterDescriptor(dynamic_typing=True)
-            ).value
+        # ---- Perception (pipeline.py) ----
+        cfg = PipelineConfig(
+            model=p("model", "yolov8n.pt"),
+            device=p("device", "auto"),
+            engine=str(p("engine", "auto")),
+            imgsz=int(p("imgsz", 320)),
+            conf=float(p("conf", 0.35, num)),
+            iou=float(p("iou", 0.6, num)),
+            dedup=bool(p("dedup", True)),
+            tracker=p("tracker", os.path.join(HERE, "bytetrack_occlusion.yaml")),
+            tracker_reid=str(p("tracker_reid", "auto")),
+            min_hits=int(p("min_hits", 1)),
+            stale_timeout=float(p("stale_timeout", 3.0, num)),
+            reid=bool(p("reid", False)),
+            reid_model=p("reid_model", os.path.join(HERE, "osnet_x0_5_msmt17.pth")),
+            reid_threshold=float(p("reid_threshold", -1.0, num)),
+            reid_memory=float(p("reid_memory", 0.0, num)),
+            reid_every=int(p("reid_every", 5)),
         )
-        self.last_seen = {}            # track_id -> last image time it was seen (seconds)
-        self.last_stamp = None         # time of the most recent image (seconds)
-        self.last_frame_wall = None    # wall clock time the most recent image arrived
+        self.stale_timeout = cfg.stale_timeout
+        self.pipeline = Pipeline(cfg, logger=self.get_logger())
 
-        # Processed frames per second, measured from image timestamps. Used to keep ByteTrack's
-        # memory equal to stale_timeout (see set_track_buffer).
-        self.fps = 0.0
-        self.last_processed_stamp = None
+        # ---- Output ----
+        self.publish_annotated = bool(p("publish_annotated", True))
+        self.annotated_fps = float(p("annotated_fps", 10.0, num))
+        self.status_period = float(p("status_period", 5.0, num))
+        self.display = Display(
+            window=bool(p("show_window", True)),
+            web_port=int(p("web_port", 0)),
+            web_fps=float(p("web_fps", 15.0, num)),
+            ui_height=int(p("ui_height", 720)),
+            title="VideoGuidanceSystem (H for keys)",
+            logger=self.get_logger(),
+        )
+        log_csv = p("log_csv", "")
+        self.csv = None
+        if log_csv:
+            from tracking_logger import TrackingLogger
+            self.csv = TrackingLogger(log_csv)
+            self.get_logger().info(f"Logging detections and events to {self.csv.log_path}")
 
-        # Depth images by timestamp, and a color image waiting for its depth image.
-        self.depth_images = {}
-        self.pending = None
+        self.pub_detections = self.pub_tracks = None
+        if HAVE_VISION_MSGS:
+            self.pub_detections = self.create_publisher(Detection2DArray, TOPIC_DETECTIONS, 10)
+            self.pub_tracks = self.create_publisher(Detection2DArray, TOPIC_TRACKS, 10)
+        else:
+            self.get_logger().warn("vision_msgs is not installed, so /perception/detections and "
+                                   "/perception/tracks are off: sudo apt install ros-humble-vision-msgs")
+        self.pub_events = self.create_publisher(String, TOPIC_EVENTS, 10)
+        self.pub_status = self.create_publisher(String, TOPIC_STATUS, 10)
+        self.pub_annotated = self.create_publisher(Image, TOPIC_ANNOTATED, qos_profile_sensor_data)
+
+        # ---- Input state, shared with the subscription callbacks (executor thread) ----
+        self.cond = threading.Condition()
+        self.latest = None                # newest color message waiting to be processed
+        self.depths = {}                  # stamp -> depth message (last few)
         self.last_depth_wall = None
+        self.intrinsics = None            # (fx, fy, cx, cy, width, height)
+        self.frame_count = 0
+        self.last_stamp = None
+        self.last_frame_wall = None
+        self.restart = False
+        self.frames_in = 0
 
         if camera_qos == "reliable":
-            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                             history=HistoryPolicy.KEEP_LAST)
+            qos = QoSProfile(depth=2, reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST)
         else:
             qos = qos_profile_sensor_data
-        self.subscription = self.create_subscription(
-            Image,
-            self.camera_topic,
-            self.image_callback,
-            qos,
-        )
+        self.create_subscription(Image, self.camera_topic, self.on_color, qos)
         if self.depth_topic:
-            self.create_subscription(Image, self.depth_topic, self.depth_callback, qos)
+            self.create_subscription(Image, self.depth_topic, self.on_depth, qos)
+        self.create_subscription(CameraInfo, self.camera_info_topic, self.on_info, qos_profile_sensor_data)
 
-        # If the camera stops sending images, image time stops moving and
-        # tracks would never go stale. This timer catches that case.
-        self.create_timer(0.5, self.check_for_stopped_camera)
-
+        self.last_status_log = time.monotonic()
+        self.last_status_pub = 0.0
+        self.last_annotated = 0.0
+        self.waiting_logged = False
         self.get_logger().info(
-            f"YOLO object entry/exit tracker started on {self.camera_topic} "
-            f"(stale timeout {self.stale_timeout:.1f}s"
-            + (f", depth from {self.depth_topic}" if self.depth_topic else "") + ")"
-        )
+            f"Perception node ready on {self.camera_topic}"
+            + (f", depth {self.depth_topic}" if self.depth_topic else "")
+            + f". {self.pipeline.describe()}. People keep their ID for {self.stale_timeout:.1f}s out of view"
+            + (" (and are recognized by appearance after that)" if cfg.reid else "") + ".")
 
-    @staticmethod
-    def stamp_of(message):
-        return message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
+    # ------------------------------------------------------------------ callbacks
+    def on_color(self, msg):
+        stamp = _seconds(msg.header.stamp)
+        with self.cond:
+            if self.last_stamp is not None and stamp < self.last_stamp - 1.0:
+                self.restart = True   # rosbag looped or the simulation was reset
+            self.last_stamp = stamp
+            self.last_frame_wall = time.monotonic()
+            self.frames_in += 1
+            self.frame_count += 1
+            if self.frame_count % self.process_every:
+                return
+            self.latest = msg
+            self.cond.notify_all()
 
-    def image_callback(self, message):
-        stamp = self.stamp_of(message)
+    def on_depth(self, msg):
+        with self.cond:
+            self.last_depth_wall = time.monotonic()
+            self.depths[_key(msg.header.stamp)] = msg
+            while len(self.depths) > 6:
+                self.depths.pop(next(iter(self.depths)))
+            self.cond.notify_all()
 
-        # Time went backwards: the rosbag restarted or the sim was reset.
-        if self.last_stamp is not None and stamp < self.last_stamp - 1.0:
-            self.get_logger().warn("Image time went backwards, clearing all tracks")
-            self.remove_all_tracks("stream restarted")
-            self.reset_tracker()
+    def on_info(self, msg):
+        k = msg.k
+        if k[0] > 0:
+            self.intrinsics = (k[0], k[4], k[2], k[5], msg.width, msg.height)
 
-        self.last_stamp = stamp
-        self.last_frame_wall = time.monotonic()
+    # ------------------------------------------------------------------ main loop
+    def next_frame(self, timeout=0.1):
+        """The newest color frame and its depth frame (same timestamp), or None."""
+        with self.cond:
+            if self.latest is None:
+                self.cond.wait(timeout)
+            if self.latest is None:
+                return None
+            color, self.latest = self.latest, None
+            if not self.depth_topic:
+                return color, None
+            key = _key(color.header.stamp)
+            depth_alive = self.last_depth_wall is not None and time.monotonic() - self.last_depth_wall < 1.0
+            deadline = time.monotonic() + 0.1
+            while depth_alive and key not in self.depths and time.monotonic() < deadline:
+                self.cond.wait(0.02)
+            depth = self.depths.get(key)
+            if depth is None and self.depths:
+                # Not the same stamp: accept the closest one if it is within 50 ms.
+                t = _seconds(color.header.stamp)
+                near = min(self.depths.values(), key=lambda m: abs(_seconds(m.header.stamp) - t))
+                if abs(_seconds(near.header.stamp) - t) < 0.05:
+                    depth = near
+            return color, depth
 
-        self.frame_count += 1
-        if self.frame_count % self.process_every != 0:
-            return
+    def run(self):
+        while rclpy.ok():
+            if self.restart:
+                self.restart = False
+                self.get_logger().warn("Image time went backwards (rosbag loop or sim reset): starting over")
+                self.handle_events(self.pipeline.remove_all(self.last_stamp or 0.0, "stream restarted"), None)
+                self.pipeline.reset()
+            item = self.next_frame()
+            if item is None:
+                if self.idle() == "quit":
+                    return
+                continue
+            if self.process(*item) == "quit":
+                return
 
-        if not self.depth_topic:
-            self.process_image(message, None)
-            return
-
-        # The color and depth images of one frame carry the same timestamp. Process the pair
-        # together; if the depth image hasn't arrived yet, wait for it (depth_callback).
-        key = (message.header.stamp.sec, message.header.stamp.nanosec)
-        if key in self.depth_images:
-            self.process_image(message, self.depth_images[key])
-        elif self.last_depth_wall is None or time.monotonic() - self.last_depth_wall > 1.0:
-            self.process_image(message, None)   # no depth coming: still track, no distances
-        else:
-            self.pending = message
-
-    def depth_callback(self, message):
-        self.last_depth_wall = time.monotonic()
-        key = (message.header.stamp.sec, message.header.stamp.nanosec)
-        self.depth_images[key] = message
-        while len(self.depth_images) > 5:
-            self.depth_images.pop(next(iter(self.depth_images)))
-
-        pending = self.pending
-        if pending is not None and (pending.header.stamp.sec, pending.header.stamp.nanosec) == key:
-            self.pending = None
-            self.process_image(pending, message)
-
-    def process_image(self, message, depth_message):
-        stamp = self.stamp_of(message)
-
-        try:
-            frame = self.bridge.imgmsg_to_cv2(
-                message,
-                desired_encoding="bgr8",
-            )
-            depth = None
-            if depth_message is not None:
-                depth = self.bridge.imgmsg_to_cv2(depth_message, desired_encoding="passthrough")
-
-            # YOLO detects people; the tracker (ByteTrack or BoT-SORT) assigns persistent IDs.
-            results = self.model.track(
-                frame,
-                tracker=self.tracker,
-                persist=True,
-                imgsz=self.imgsz,
-                conf=self.conf,
-                classes=[0],
-                device="cpu",
-                verbose=False,
-            )
-            self.set_track_buffer(stamp)
-
-            # (our id, box, confidence, distance in m or None) for each confirmed person
-            people = self.confirmed_people(results[0].boxes, depth, frame, stamp)
-            current_ids = {person[0] for person in people}
-            boxes = results[0].boxes
-            tracked = 0 if boxes is None or boxes.id is None else len(boxes.id)
-            self.log_status(tracked, len(people))
-
-            # A newly observed ID means that an object entered the view.
-            for track_id in current_ids:
-                if track_id not in self.last_seen:
-                    self.get_logger().info(
-                        f"Object entered camera view: ID {track_id}{self.reid_note(track_id)}"
-                    )
-
-                self.last_seen[track_id] = stamp
-
-            # Remove tracks that have not been seen for stale_timeout seconds.
-            for track_id, seen_at in list(self.last_seen.items()):
-                if stamp - seen_at > self.stale_timeout:
-                    self.get_logger().info(
-                        f"Object left camera view: ID {track_id} "
-                        f"(unseen for {stamp - seen_at:.1f}s)"
-                    )
-                    del self.last_seen[track_id]
-                    self.forget(track_id)
-
-            if self.show_window:
-                cv2.imshow(
-                    "YOLO Tracking (Ctrl+C in the terminal to stop)",
-                    self.draw(frame, people, depth is not None),
-                )
-                cv2.waitKey(1)
-
-        except Exception as error:
-            self.get_logger().error(
-                f"Image processing error: {error}"
-            )
-
-    def reid_note(self, display_id):
-        """How re-identification decided an ID, for the entered log line."""
-        if self.reid is None or display_id not in self.reid_events:
-            return ""
-        how, score, closest = self.reid_events[display_id]
-        if how == "reidentified":
-            return f" (re-identified by appearance, similarity {score:.2f})"
-        if closest is None:
-            return " (new person)"
-        return (f" (new person; most similar remembered: ID {closest} at {score:.2f}, "
-                f"needs {self.reid.threshold:.2f})")
-
-    def count_detections(self, predictor):
-        boxes = predictor.results[0].boxes
-        confidences = [] if boxes is None else boxes.conf.cpu().tolist()
-        strong = sum(1 for c in confidences if c >= 0.25)
-        self.detections = (strong, len(confidences) - strong, max(confidences, default=0.0))
-
-    def log_status(self, tracked, with_id):
+    def idle(self):
         now = time.monotonic()
-        if self.status_period <= 0 or now - self.last_status_wall < self.status_period:
+        camera_ok = self.last_frame_wall is not None and now - self.last_frame_wall < 2.0
+        if self.last_frame_wall is None and not self.waiting_logged and now - self.last_status_log > 5:
+            images = sorted(name for name, types in self.get_topic_names_and_types()
+                            if "sensor_msgs/msg/Image" in types and name != TOPIC_ANNOTATED)
+            self.get_logger().warn(
+                f"No images on {self.camera_topic} yet. Is the camera running? "
+                + (f"Image topics that exist: {', '.join(images)} (set camera_topic:=...)" if images
+                   else "No image topics exist at all."))
+            self.waiting_logged = True
+        # Camera stopped: nobody can be seen, so everyone leaves after stale_timeout.
+        if (self.last_frame_wall is not None and now - self.last_frame_wall > self.stale_timeout
+                and self.pipeline.identity.in_view):
+            self.handle_events(self.pipeline.remove_all(self.last_stamp, "no camera frames"), None)
+        self.publish_status(camera_ok)
+        return self.display.idle(camera_ok=camera_ok, camera=self.camera_text(camera_ok))
+
+    def camera_text(self, ok=True):
+        if not ok:
+            return "no frames"
+        return f"{self.camera_topic.split('/zed_node/')[-1] if '/zed_node/' in self.camera_topic else 'sim camera'}"
+
+    def process(self, color_msg, depth_msg):
+        t0 = time.perf_counter()
+        try:
+            frame = self.bridge.imgmsg_to_cv2(color_msg, desired_encoding="bgr8")
+            depth = None
+            if depth_msg is not None:
+                depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding="passthrough")
+                if depth.dtype == np.uint16:      # millimeters (openni_depth_mode) -> meters
+                    depth = depth.astype(np.float32) / 1000.0
+                if depth.shape[:2] != frame.shape[:2]:
+                    depth = cv2.resize(depth, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_NEAREST)
+            intrinsics = None
+            if self.intrinsics is not None:
+                fx, fy, cx, cy, w, h = self.intrinsics
+                sx = frame.shape[1] / w if w else 1.0
+                sy = frame.shape[0] / h if h else 1.0
+                intrinsics = (fx * sx, fy * sy, cx * sx, cy * sy)
+
+            stamp = _seconds(color_msg.header.stamp)
+            result = self.pipeline.process(frame, stamp, depth=depth, intrinsics=intrinsics)
+        except Exception as error:   # keep running on a bad frame, but say why
+            self.get_logger().error(f"Image processing error: {error}")
+            if self.csv:
+                self.csv.log_processing_error(self.frame_count, error)
+            return None
+
+        latency = (time.perf_counter() - t0) * 1000
+        self.handle_events(result.events, result)
+        self.publish_detections(result, color_msg.header)
+        if self.csv:
+            for person in result.people:
+                self.csv.log_detection(self.frame_count, person.person_id, 0, "person", person.confidence,
+                                       person.box, result.timings.get("total", 0.0))
+            if not result.people:
+                self.csv.log_frame_without_detections(self.frame_count, result.timings.get("total", 0.0))
+
+        want_topic = (self.publish_annotated and self.pub_annotated.get_subscription_count() > 0
+                      and time.monotonic() - self.last_annotated >= 1.0 / max(0.1, self.annotated_fps))
+        image, action = self.display.show(
+            frame, result, self.pipeline.identity, depth=depth, backend=self.pipeline.detector.describe(),
+            camera=self.camera_text(), latency_ms=latency, render=want_topic)
+        if want_topic and image is not None:
+            out = self.bridge.cv2_to_imgmsg(image, encoding="bgr8")
+            out.header = color_msg.header
+            self.pub_annotated.publish(out)
+            self.last_annotated = time.monotonic()
+        self.log_status(result, latency)
+        self.publish_status(True, result, latency)
+        return action
+
+    # ------------------------------------------------------------------ output
+    def handle_events(self, events, result):
+        for event in events:
+            verb = "entered" if event.kind == "entered" else "left"
+            self.get_logger().info(f"Object {verb} camera view: ID {event.person_id} ({event.describe()})")
+            self.pub_events.publish(String(data=json.dumps(event.as_dict())))
+            self.display.event(event)
+            if self.csv:
+                self.csv.log_tracking_event(self.frame_count, verb, event.person_id,
+                                            result.timings.get("total", 0.0) if result else 0.0)
+
+    def publish_detections(self, result, header):
+        if not HAVE_VISION_MSGS:
             return
-        self.last_status_wall = now
-        strong, weak, best = self.detections
-        self.get_logger().info(
-            f"Status: YOLO sees {strong} people"
-            + (f" (+{weak} weak, under 25%)" if weak else "")
-            + (f", best {best * 100:.0f}%" if strong or weak else "")
-            + f" -> tracker follows {tracked} -> {with_id} with an ID, {self.fps:.1f} fps"
-            + (f", remembering {len(self.reid)} people" if self.reid is not None else "")
-        )
-
-    def confirmed_people(self, boxes, depth, frame, stamp):
-        """The tracker's results with our IDs: only people tracked for min_hits frames in a row.
-
-        With re-identification, a newly confirmed track is first compared with every remembered
-        person who is not in view right now, and gets their ID if the appearance matches.
-        """
-        self.reid_events = {}
-        rows = []
-        if boxes is not None and boxes.id is not None:
-            rows = list(zip(boxes.id.int().cpu().tolist(), boxes.xyxy.cpu().tolist(),
-                            boxes.conf.cpu().tolist()))
-
-        # 1. Which tracks already have an ID, and which reach min_hits now.
-        visible, confirming = set(), []
-        for tracker_id, _, _ in rows:
-            self.hits[tracker_id] = self.hits.get(tracker_id, 0) + 1
-            if tracker_id in self.display_ids:
-                visible.add(self.display_ids[tracker_id])
-            elif self.hits[tracker_id] >= self.min_hits:
-                confirming.append(tracker_id)
-
-        # 2. Appearance samples, in one batch: tracks not confirmed yet (for matching), and
-        #    confirmed people due for a new sample when the view of them is clear.
-        if self.reid is not None and rows:
-            self.sample_appearance(rows, frame, stamp)
-
-        # 3. Give newly confirmed tracks an ID: a remembered person's, or a new one.
-        if confirming:
-            matches = {}
-            if self.reid is not None:
-                queries = {t: mean_feature(self.track_features.get(t, [])) for t in confirming}
-                matches = self.reid.match(queries, exclude=visible)
-            for tracker_id in confirming:
-                person_id, score, closest = matches.get(tracker_id, (None, None, None))
-                if person_id is None:
-                    person_id, how = self.next_display_id, "new"
-                    self.next_display_id += 1
-                else:
-                    how = "reidentified"
-                    # Their old track (lost earlier) no longer stands for them.
-                    for t in [t for t, d in self.display_ids.items() if d == person_id]:
-                        del self.display_ids[t]
-                self.display_ids[tracker_id] = person_id
-                visible.add(person_id)
-                self.reid_events[person_id] = (how, score, closest)
-                if self.reid is not None:
-                    for feature in self.track_features.pop(tracker_id, []):
-                        self.reid.add(person_id, feature, stamp)
-
-        # 4. The confirmed people in this frame.
-        people = []
-        seen = set()
-        for tracker_id, box, confidence in rows:
-            seen.add(tracker_id)
-            if tracker_id not in self.display_ids:
-                continue
-            person_id = self.display_ids[tracker_id]
-            if self.reid is not None:
-                self.reid.seen(person_id, stamp)
-            meters = person_distance(depth, box) if depth is not None else None
-            people.append((person_id, box, confidence, meters))
-
-        # Candidates must be seen in consecutive frames to count.
-        for tracker_id in list(self.hits):
-            if tracker_id not in seen and tracker_id not in self.display_ids:
-                del self.hits[tracker_id]
-                self.track_features.pop(tracker_id, None)
-        if self.reid is not None:
-            self.reid.expire(stamp)
-        return people
-
-    def sample_appearance(self, rows, frame, stamp):
-        img_h, img_w = frame.shape[:2]
-        wanted, crops = [], []
-        for i, (tracker_id, box, confidence) in enumerate(rows):
-            others = [b for j, (_, b, _) in enumerate(rows) if j != i]
-            if tracker_id in self.display_ids:
-                self.since_sample[tracker_id] = self.since_sample.get(tracker_id, self.reid_every) + 1
-                # A clear view only: confident, and not overlapping someone else (whose clothes
-                # would end up in this person's sample).
-                if (self.since_sample[tracker_id] < self.reid_every or confidence < 0.5
-                        or box_overlap(box, others) > 0.2):
-                    continue
-                self.since_sample[tracker_id] = 0
-            elif box_overlap(box, others) > 0.5:
-                continue
-            x1, y1, x2, y2 = (int(round(v)) for v in box)
-            crop = frame[max(0, y1):min(img_h, y2), max(0, x1):min(img_w, x2)]
-            if crop.size:
-                wanted.append(tracker_id)
-                crops.append(crop)
-        for tracker_id, feature in zip(wanted, self.reid.extractor.extract_batch(crops)):
-            if tracker_id in self.display_ids:
-                self.reid.add(self.display_ids[tracker_id], feature, stamp)
-            elif feature is not None:
-                samples = self.track_features.setdefault(tracker_id, [])
-                samples.append(feature)
-                del samples[:-5]   # the last 5 samples are enough
-
-    def forget(self, display_id):
-        """Drop the tracker ids behind one of our ids once it has gone stale."""
-        for tracker_id in [t for t, d in self.display_ids.items() if d == display_id]:
-            del self.display_ids[tracker_id]
-            self.hits.pop(tracker_id, None)
-            self.since_sample.pop(tracker_id, None)
-        # With re-identification, their appearance stays remembered (reidentifier.py).
+        detections = Detection2DArray(header=header)
+        tracks = Detection2DArray(header=header)
+        for box, conf, pid in result.detections:
+            detections.detections.append(self._detection(header, box, conf, pid))
+        for person in result.people:
+            tracks.detections.append(self._detection(header, person.box, person.confidence, person.person_id,
+                                                     person.position))
+        # Published for every processed frame, even when empty, so subscribers can tell
+        # "nobody in view" from "node not running".
+        self.pub_detections.publish(detections)
+        self.pub_tracks.publish(tracks)
 
     @staticmethod
-    def draw(frame, people, with_depth):
-        """Boxes with our IDs (one color per ID), confidence and, with depth, the distance."""
-        image = frame.copy()
-        for display_id, (x1, y1, x2, y2), confidence, meters in people:
-            hue = (display_id * 47) % 180
-            color = tuple(int(c) for c in cv2.cvtColor(
-                np.uint8([[[hue, 220, 230]]]), cv2.COLOR_HSV2BGR)[0, 0])
-            label = f"ID {display_id}  {confidence * 100:.0f}%"
-            if with_depth:
-                label += f"  {meters:.1f} m" if meters is not None else "  ? m"
-            x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
-            cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
-            (width, height), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-            ty = max(height + 4, y1)
-            tx = max(0, min(x1, image.shape[1] - width - 4))   # keep the label inside the image
-            cv2.rectangle(image, (tx, ty - height - 4), (tx + width + 4, ty), color, -1)
-            cv2.putText(image, label, (tx + 2, ty - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                        (0, 0, 0), 1, cv2.LINE_AA)
-        cv2.putText(image, f"{len(people)} people", (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                    (255, 255, 255), 2, cv2.LINE_AA)
-        return image
+    def _detection(header, box, conf, pid, position=None):
+        d = Detection2D(header=header)
+        d.id = "" if pid is None else str(pid)
+        x1, y1, x2, y2 = box
+        center = d.bbox.center
+        if hasattr(center, "position"):   # vision_msgs 4.x (Humble)
+            center.position.x, center.position.y = float((x1 + x2) / 2), float((y1 + y2) / 2)
+        else:                             # older vision_msgs
+            center.x, center.y = float((x1 + x2) / 2), float((y1 + y2) / 2)
+        d.bbox.size_x, d.bbox.size_y = float(x2 - x1), float(y2 - y1)
+        hyp = ObjectHypothesisWithPose()
+        hyp.hypothesis.class_id = "person"
+        hyp.hypothesis.score = float(conf)
+        if position is not None:   # meters, camera optical frame (x right, y down, z forward)
+            hyp.pose.pose.position.x, hyp.pose.pose.position.y, hyp.pose.pose.position.z = map(float, position)
+            hyp.pose.pose.orientation.w = 1.0
+        d.results.append(hyp)
+        return d
 
-    def set_track_buffer(self, stamp):
-        """Keep ByteTrack's memory of a hidden object equal to stale_timeout seconds.
-
-        ByteTrack counts how long an object has been gone in processed frames (track_buffer),
-        but the frame rate differs a lot between the sim, a laptop and the Jetson. Converting
-        stale_timeout to frames from the measured rate means an object that comes back within
-        stale_timeout keeps its ID on any machine.
-        """
-        if self.last_processed_stamp is not None:
-            dt = stamp - self.last_processed_stamp
-            if 0 < dt < 5.0:
-                self.fps = 1.0 / dt if self.fps == 0 else 0.8 * self.fps + 0.2 / dt
-        self.last_processed_stamp = stamp
-
-        trackers = getattr(getattr(self.model, "predictor", None), "trackers", None)
-        if not trackers or self.fps <= 0:
+    def publish_status(self, camera_ok, result=None, latency=None):
+        now = time.monotonic()
+        if now - self.last_status_pub < 1.0:
             return
-        frames = max(2, round(self.stale_timeout * self.fps))
-        for tracker in trackers:
-            # The attribute is called max_time_lost in older Ultralytics versions.
-            for name in ("max_frames_lost", "max_time_lost"):
-                if hasattr(tracker, name):
-                    setattr(tracker, name, frames)
+        self.last_status_pub = now
+        identity = self.pipeline.identity
+        status = dict(camera_ok=camera_ok, fps=round(self.pipeline.fps, 2), in_view=len(identity.in_view),
+                      remembered=len(identity.people), detector=self.pipeline.detector.describe())
+        if latency is not None:
+            status["latency_ms"] = round(latency, 1)
+        self.pub_status.publish(String(data=json.dumps(status)))
 
-    def check_for_stopped_camera(self):
-        if self.last_frame_wall is None or not self.last_seen:
+    def log_status(self, result, latency):
+        """Every status_period seconds: what each stage sees, which shows where a visible person
+        gets lost (YOLO missed them, or they are still being confirmed)."""
+        now = time.monotonic()
+        if self.status_period <= 0 or now - self.last_status_log < self.status_period:
             return
+        self.last_status_log = now
+        t = result.timings
+        self.get_logger().info(
+            f"Status: YOLO {result.raw_detections} boxes ({result.duplicates_removed} duplicates removed) "
+            f"-> {len(result.people)} people with an ID, {len(result.pending)} being confirmed; "
+            f"{len(self.pipeline.identity.people)} remembered. {self.pipeline.fps:.1f} fps, {latency:.0f} ms "
+            f"(detect {t.get('detect', 0):.0f}, features {t.get('features', 0):.0f}, "
+            f"track {t.get('track', 0):.0f}, identity {t.get('identity', 0):.0f})")
 
-        if time.monotonic() - self.last_frame_wall > self.stale_timeout:
-            self.remove_all_tracks("no camera frames")
-
-    def remove_all_tracks(self, reason):
-        for track_id in sorted(self.last_seen):
-            self.get_logger().info(
-                f"Object left camera view: ID {track_id} ({reason})"
-            )
-        self.last_seen.clear()
-
-    def reset_tracker(self):
-        # Clear ByteTrack's memory so old IDs cannot come back. IDs restart at 1.
-        predictor = getattr(self.model, "predictor", None)
-        for tracker in getattr(predictor, "trackers", None) or []:
-            tracker.reset()
-        self.last_processed_stamp = None
-        self.display_ids.clear()
-        self.hits.clear()
-        self.next_display_id = 1
-        self.track_features.clear()
-        self.since_sample.clear()
-        if self.reid is not None:
-            self.reid.reset()
+    def close(self):
+        self.display.close()
+        if self.csv:
+            self.csv.close()
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = YoloCameraNode()
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    def spin():
+        try:
+            executor.spin()
+        except Exception:   # ExternalShutdownException on Ctrl+C: expected
+            pass
 
+    spinner = threading.Thread(target=spin, daemon=True)
+    spinner.start()
     try:
-        rclpy.spin(node)
+        node.run()
     except KeyboardInterrupt:
         pass
     finally:
-        cv2.destroyAllWindows()
+        node.close()
+        executor.shutdown(timeout_sec=1.0)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
