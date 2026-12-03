@@ -312,6 +312,24 @@ Tested on photos (stand-in for the camera, with the clothing-color fallback, sin
 can't be downloaded in that test environment): people hidden for 10 s and a camera "leaving the
 room" for 20 s kept their IDs, and different people got new IDs. Re-ID added about 14% CPU time.
 
+**Fewer duplicate boxes and lost IDs:** a partly hidden person (behind a sign, a table, another
+person) often got two boxes from YOLO, one on the whole person and one on part of them, and so two IDs.
+Between YOLO and the tracker, the node now removes a box that lies mostly inside another box and lines
+up with it like part of the same body; with the ZED's depth it also has to be at the same distance, so
+two real people standing one behind the other are both kept (`dedup:=false` turns this off). A track
+sitting on top of someone who already has an ID never gets an ID itself. For re-identification, a new
+track now waits a few frames (up to 4) for a better look before deciding, unless the match is already
+clear; for 4 seconds after someone gets a new ID, they keep being compared with the people not in view,
+and the new ID is merged into the old one if it now clearly matches:
+
+```
+Object left camera view: ID 9 (same person as ID 4)
+Object entered camera view: ID 4 (re-identified by appearance after a closer look, similarity 0.78)
+```
+
+Appearance samples that suddenly don't look like the person (the tracker followed someone else after
+two people crossed) are kept out of their memory, so they don't cause wrong matches later.
+
 **Detecting more people:** the ZED launch uses `yolo11s.pt` instead of the sim's `yolov8n.pt`.
 On a test crowd scene with near and far people (VGA, image size 640) it found 59% of them at 25%+
 confidence instead of 20%, at about twice the CPU time. Options:
@@ -347,6 +365,7 @@ New node parameters (defaults keep the simulation behavior unchanged):
 | `tracker` | `bytetrack_occlusion.yaml` | `botsort_zed.yaml` |
 | `conf` | `0.35` | `0.1` |
 | `min_hits` | `1` | `3` |
+| `dedup` | `true` | `true` |
 
 ## Testing
 
