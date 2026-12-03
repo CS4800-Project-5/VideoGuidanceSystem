@@ -180,13 +180,16 @@ class ReIdentifier:
         sims = sorted((self.extractor.similarity(feature, f) for f in self.banks[person_id]), reverse=True)
         return float(np.mean(sims[:3]))
 
-    def match(self, queries, exclude=()):
+    def match(self, queries, exclude=(), candidates=None, threshold=None):
         """queries: {key: feature or None}. Returns {key: (person_id or None, best_score, best_id)}.
 
         One-to-one: each remembered person is given to at most one query, best scores first, and
-        people in `exclude` (in view right now) are never candidates.
+        people in `exclude` (in view right now) are never candidates. `candidates` limits the search
+        to those IDs; `threshold` overrides self.threshold for this call.
         """
-        candidates = [p for p in self.banks if p not in exclude]
+        threshold = self.threshold if threshold is None else threshold
+        pool = self.banks if candidates is None else [p for p in candidates if p in self.banks]
+        candidates = [p for p in pool if p not in exclude and self.banks.get(p)]
         scored = {}
         for key, feature in queries.items():
             if feature is None or not candidates:
@@ -196,7 +199,7 @@ class ReIdentifier:
 
         result = {key: (None, s[0][0] if s else None, s[0][1] if s else None) for key, s in scored.items()}
         pairs = sorted(((s, key, p) for key, lst in scored.items() for s, p in lst
-                        if s >= self.threshold), reverse=True)
+                        if s >= threshold), reverse=True)
         taken_keys, taken_people = set(), set()
         for s, key, p in pairs:
             if key in taken_keys or p in taken_people:
@@ -212,7 +215,7 @@ class ReIdentifier:
 
     def add(self, person_id, feature, stamp):
         """Add an appearance sample for a person. Near-duplicates of an existing sample are
-        skipped so the bank keeps a variety of views; the oldest sample goes when it's full."""
+        skipped so the bank keeps a variety of views."""
         self.last_seen[person_id] = stamp
         if feature is None:
             return
@@ -221,10 +224,26 @@ class ReIdentifier:
             return
         bank.append(feature)
         if len(bank) > self.bank_size:
-            bank.pop(0)
+            # Full: drop the most redundant sample (the one most like another), so the bank keeps
+            # the widest variety of views instead of only the most recent ones.
+            redundancy = [max(self.extractor.similarity(f, g) for k, g in enumerate(bank) if k != i)
+                          for i, f in enumerate(bank[:-1])]
+            bank.pop(int(np.argmax(redundancy)))
 
     def seen(self, person_id, stamp):
         self.last_seen[person_id] = stamp
+
+    def samples(self, person_id):
+        return len(self.banks.get(person_id, ()))
+
+    def bank_mean(self, person_id):
+        return mean_feature(self.banks.get(person_id, []))
+
+    def merge(self, source_id, target_id, stamp):
+        """Move every sample of source_id into target_id (the same person, found out late)."""
+        for feature in self.banks.pop(source_id, []):
+            self.add(target_id, feature, stamp)
+        self.last_seen.pop(source_id, None)
 
     def expire(self, stamp):
         """Forget people not seen for memory_seconds (only if memory_seconds > 0)."""
