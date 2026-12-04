@@ -54,8 +54,14 @@ yolo_camera_node.py  (ROS 2 wrapper; processes the newest frame, never a backlog
                            late correction, drift guard; entered / left events
         │
         ├─► /perception/detections, /tracks (with 3D position), /track_events, /status, /image_annotated
+        ├─► CSV log (tracking_logger.py) for evaluate_tracking.py and the automated tests
         └─► display.py: OpenCV window (visualizer.py) and web dashboard (web_ui.py, port 8080)
+
+uav_state.py: the UAV's pose and state from PX4 through MAVROS (status, CSV, optional TF)
 ```
+
+The camera is always moving (handheld in tests, on the drone in flight), so tracking is BoT-SORT
+only: it estimates the camera's own motion from the background and corrects for it.
 
 | File | Purpose |
 | --- | --- |
@@ -67,7 +73,7 @@ yolo_camera_node.py  (ROS 2 wrapper; processes the newest frame, never a backlog
 | `pipeline.py` | The whole per-frame pipeline without ROS (detector, duplicate removal, tracker, identity, 3D positions). |
 | `detector.py` | YOLO on TensorRT / CUDA / CPU; builds TensorRT engines. |
 | `geometry.py` | Box math, torso depth, duplicate-box suppression. |
-| `tracking.py` | Drives Ultralytics' BoT-SORT / ByteTrack directly, with appearance features. |
+| `tracking.py` | Drives Ultralytics' BoT-SORT directly, with appearance features. |
 | `identity.py` | Stable person IDs, re-identification decisions, enter / leave events. |
 | `reidentifier.py` | Appearance models (OSNet, clothing colors) and the memory of what each person looks like. |
 | `osnet.py` | OSNet person re-identification network, from [torchreid](https://github.com/KaiyangZhou/deep-person-reid) (MIT). |
@@ -75,11 +81,18 @@ yolo_camera_node.py  (ROS 2 wrapper; processes the newest frame, never a backlog
 | `run_video.py` | Runs the pipeline on a video file or webcam, without ROS: for testing and tuning on any computer. |
 | `botsort_jetson.yaml` | BoT-SORT settings for the real camera (Jetson and laptop). |
 | `sim.launch.py` | Starts PX4 + Gazebo, the image bridge, the node, and optionally MAVROS, QGroundControl, a raw camera viewer, and rosbag recording. |
-| `bytetrack_occlusion.yaml`, `botsort_sim.yaml` | Tracker settings for the simulation. |
+| `botsort_sim.yaml` | Tracker settings for the simulation. |
 | `scenario.py` | Repeatable Gazebo test scenarios (entry/exit and occlusion) driven by the `gz` CLI. |
 | `zed.launch.py`, `setup_zed.sh` | The real ZED on a laptop without an NVIDIA GPU, and its setup (`zed-demo` command). |
 | `compare_models.py` | Compares YOLO models and input sizes on a recorded rosbag. |
-| `tracking_logger.py` | CSV log of detections and events (`log_csv:=path`). |
+| `tracking_logger.py` | CSV log of detections and events, with image time, 3D position and the UAV pose (`log_csv`). |
+| `uav_state.py` | Reads the UAV's pose and state (armed, flight mode) from PX4 through MAVROS; optionally publishes the pose to TF. |
+| `evaluate_tracking.py` | Performance report from the CSV log: frame rate, latency, detection rate, IDs per real person, track continuity ([Measuring performance](#measuring-performance)). |
+| `scenario_test.py` | Automated simulation test: runs the Gazebo scenarios, checks the logged events and IDs, and measures detection accuracy ([Automated tests](#automated-tests)). |
+| `replay_test.py` | Replays a recorded rosbag through the node and checks the performance report against limits. |
+| `tests/` | Unit tests for duplicate-box removal and ID decisions. |
+| `webcam_publisher.py` | Publishes a laptop webcam on `/webcam/image_raw` for quick tracking tests (`camera_topic:=/webcam/image_raw`). |
+| `measuring_feature.py`, `stale_track_manager.py`, `run_camera_sim.sh` | Earlier team prototypes: accuracy measurement, stale-track handling, and a camera-simulation start script. |
 | [`docs/ros_interfaces.md`](docs/ros_interfaces.md) | The published topics and message contents, for other teams. |
 
 ## Requirements status
@@ -87,8 +100,8 @@ yolo_camera_node.py  (ROS 2 wrapper; processes the newest frame, never a backlog
 | Core requirement | Status |
 | --- | --- |
 | Accept camera images through ROS 2 | ✅ Simulation, ZED on a laptop, ZED on the Jetson |
-| Obtain UAV pose/state from PX4 through MAVROS | 🟡 MAVROS can be launched in the simulation; the node does not use it yet |
-| Detect objects of specified target classes | ✅ People (the project's target class) |
+| Obtain UAV pose/state from PX4 through MAVROS | ✅ `uav_state.py` reads pose and state (`mavros:=true` in the sim, `uav:=true` on the drone); in the status log and topic, the CSV, and optionally TF. Missing or late messages only log a warning |
+| Detect objects of specified target classes | ✅ `classes` parameter, by YOLO's COCO names (default `[person]`, e.g. `classes:="[person, car]"`); the class is in the topics, events and CSV. Re-identification is for people |
 | Bounding box, class label, and confidence per detection | ✅ Published on `/perception/detections` and `/perception/tracks` |
 | Assign persistent IDs | ✅ BoT-SORT + identity layer, IDs numbered 1, 2, 3, ... |
 | Associate detections with existing tracks across frames | ✅ BoT-SORT with camera-motion compensation and appearance features |
@@ -98,8 +111,8 @@ yolo_camera_node.py  (ROS 2 wrapper; processes the newest frame, never a backlog
 | Publish detections and tracks through documented ROS 2 interfaces | ✅ [`docs/ros_interfaces.md`](docs/ros_interfaces.md) |
 | Visualize boxes, classes, confidences, and IDs | ✅ OpenCV window, web dashboard, `/perception/image_annotated` |
 | Log detection and tracking results for analysis | ✅ CSV (`log_csv:=...`), ROS logs, rosbag (`record:=true`) |
-| Measure performance (accuracy, track continuity, latency, FPS) | 🟡 Live FPS and per-stage latency (`/perception/status`, logs); ID continuity measured offline on video (see [Detection and tracking quality](#detection-and-tracking-quality)) |
-| Automated tests with repeatable scenarios | 🟡 `tests/` checks duplicate removal and ID decisions automatically; `scenario.py` (Gazebo) and `run_video.py` (footage) are checked by hand |
+| Measure performance (accuracy, track continuity, latency, FPS) | ✅ `scenario_test.py` measures detection accuracy against the simulation's ground truth; `evaluate_tracking.py` reports frame rate, latency, IDs per real person and track continuity; live FPS and latency on `/perception/status` |
+| Automated tests with repeatable scenarios | ✅ `scenario_test.py` (Gazebo scenarios, checked automatically), `replay_test.py` (recorded rosbags, with limits), `tests/` (duplicate removal and ID decisions) |
 
 ## Setup
 
@@ -119,7 +132,8 @@ Install ROS 2 Humble (`ros-humble-desktop`), Gazebo Harmonic, and PX4 (built wit
 ```bash
 sudo apt update
 sudo apt install ros-humble-ros-gzharmonic ros-humble-image-tools ros-humble-rosbag2 \
-                 ros-humble-mavros ros-humble-mavros-extras python3.10-venv
+                 ros-humble-mavros ros-humble-mavros-extras ros-humble-vision-msgs \
+                 ros-humble-tf2-ros-py python3.10-venv
 sudo /opt/ros/humble/lib/mavros/install_geographiclib_datasets.sh   # only needed for mavros:=true
 ```
 
@@ -154,7 +168,7 @@ ls ~/.gz/fuel/fuel.gazebosim.org/openrobotics/models/scrubs/2/model.sdf   # must
 ln -sf ~/VideoGuidanceSystem/yolo_camera_node.py ~/yolo_camera_node.py
 ```
 
-The node follows the symlink and loads `bytetrack_occlusion.yaml` from the repo folder. If you copy the file instead of linking it, copy the YAML next to it too.
+The node follows the symlink and loads its other files (the pipeline modules, tracker settings and model weights) from the repo folder, so link it rather than copying it.
 
 ### 5. Check the install
 
@@ -199,28 +213,29 @@ ros2 launch ./sim.launch.py
 # Optional extras
 ros2 launch ./sim.launch.py software_render:=true mavros:=true qgc:=true
 
-# Record the camera feed and logs to a rosbag
+# Record the camera feed, logs and results to a rosbag
 ros2 launch ./sim.launch.py record:=true bag_name:=object_occlusion_test
 
-# Same tracking settings as the real ZED camera (BoT-SORT, see below)
-ros2 launch ./sim.launch.py tracker:=botsort
+# Also read the UAV's pose and state from PX4 (MAVROS)
+ros2 launch ./sim.launch.py mavros:=true
 ```
 
-Launch arguments: `px4`, `yolo`, `mavros`, `qgc`, `viewer`, `record`, `software_render`, `show_window` (all `true`/`false`), `bag_name`, `stale_timeout` (seconds, default 3.0) and `tracker`:
+Launch arguments: `px4`, `yolo`, `mavros`, `qgc`, `viewer`, `record`, `software_render`, `show_window`, `reid` (all `true`/`false`), `bag_name`, `stale_timeout` (seconds, default 3.0) and `classes` (default `[person]`).
 
-- `bytetrack` (default): the original settings, ByteTrack on every 3rd frame.
-- `botsort`: the same tracking settings as `zed.launch.py`: BoT-SORT with camera motion
-  compensation, every frame, an ID only after 3 frames in a row. One difference
-  ([`botsort_sim.yaml`](botsort_sim.yaml)): tracking starts at 25% confidence instead of 40%,
-  because YOLO is less confident about the rendered person and would otherwise never track them.
+The simulation uses the same tracking settings as the ZED (BoT-SORT with camera motion compensation,
+every frame, an ID only after 3 frames in a row, re-identification), except that tracking starts at 25%
+confidence instead of 40% ([`botsort_sim.yaml`](botsort_sim.yaml)), because YOLO is less confident about
+the rendered person and would otherwise never track them. With `mavros:=true` the node also reads the
+UAV's pose and state and publishes the pose to TF ([UAV pose and state](#uav-pose-and-state-mavros)).
 
 Every 5 seconds the node logs what each stage sees, for example
 `Status: YOLO sees 1 people, best 37% -> tracker follows 1 -> 1 with an ID, 4.2 fps`. If a visible
 person gets no box, this shows whether YOLO missed them or the tracker filtered them out
 (`status_period:=0` turns it off).
 
-`setup_zed.sh` also adds a `sim-demo` command: `ros2 launch ./sim.launch.py tracker:=botsort`, plus
-`software_render:=true` when it detects a virtual machine. Options go after it, for example
+`setup_zed.sh` also adds a `sim-demo` command: `ros2 launch ./sim.launch.py`, plus
+`software_render:=true` when it detects a virtual machine (run it again after updating: older versions
+passed a `tracker:=botsort` option that no longer exists). Options go after it, for example
 `sim-demo record:=true bag_name:=sim_test`.
 
 Ctrl+C stops everything and closes the rosbag cleanly.
@@ -236,7 +251,7 @@ YOLO as a TensorRT FP16 engine, BoT-SORT with OSNet appearance features, and re-
 **Once, on the Jetson, with internet:**
 
 ```bash
-git clone -b jetson-orin https://github.com/CS4800-Project-5/VideoGuidanceSystem.git ~/VideoGuidanceSystem
+git clone https://github.com/CS4800-Project-5/VideoGuidanceSystem.git ~/VideoGuidanceSystem
 cd ~/VideoGuidanceSystem
 bash setup_jetson.sh --check      # only looks: what is there, what is missing (changes nothing)
 bash setup_jetson.sh              # adds what is missing, inside this folder only
@@ -246,7 +261,7 @@ bash setup_jetson.sh              # adds what is missing, inside this folder onl
 `ZED_WS=/path bash setup_jetson.sh`), TensorRT and PyTorch, and uses them. It adds, all inside the repo
 folder: a Python environment `.venv` (it sees the Jetson's own packages and never replaces its PyTorch),
 Ultralytics, the YOLO weights and their TensorRT engine (5-15 minutes of GPU time, once), the OSNet
-weights, `vision_msgs` built in `.ros_ws` only if it isn't installed, and a small settings file
+weights (the full-size `osnet_ibn_x1_0`, used on the GPU, and the small `osnet_x0_5` as the fallback), `vision_msgs` built in `.ros_ws` only if it isn't installed, and a small settings file
 `.vgs_config`. To remove everything, delete those (or the folder). If something can only be fixed by an
 admin (for example PyTorch missing an NVIDIA library), it stops and says exactly what to ask for.
 
@@ -257,6 +272,8 @@ admin (for example PyTorch missing an NVIDIA library), it stops and says exactly
 ./run_jetson.sh start_camera:=false            # never start the ZED: wait for the usual one
 ./run_jetson.sh record:=true bag_name:=flight1 # also record camera, depth and results
 ./run_jetson.sh model:=yolo11n.pt              # faster, finds fewer far-away people
+./run_jetson.sh uav:=true                      # on the drone: read the UAV pose and state from MAVROS
+./run_jetson.sh world_frame:=map               # with the ZED's positional tracking: position-aware re-ID
 ```
 
 `run_jetson.sh` sources the right setup files (from `.vgs_config`) and runs `ros2 launch ./jetson.launch.py`
@@ -279,7 +296,10 @@ never a ZED that was already running. Other teams read the results from the
 | `stale_timeout` | `3.0` | seconds out of view before `left` is reported (they are still recognized later) |
 | `show_window` | `auto` | OpenCV window if a monitor is attached |
 | `web` / `web_port` | `true` / `8080` | web dashboard |
-| `log_csv` | off | CSV of every detection and event, e.g. `log_csv:=/home/$USER/flight1.csv` |
+| `classes` | `[person]` | classes to detect and track (YOLO's COCO names), e.g. `classes:="[person, car]"`; re-identification is for people only |
+| `uav` | `false` | read the UAV's pose and state from MAVROS (on the drone) |
+| `world_frame` | empty (off) | fixed TF frame (`map`, `odom`) for re-ID's position check; needs something publishing TF (the ZED's positional tracking, which `zed_params_vgs.yaml` leaves off, or MAVROS) |
+| `log_csv` | `yolo_tracking_log.csv` in the repo folder | CSV of every detection and event, for `evaluate_tracking.py`; e.g. `log_csv:=/home/$USER/flight1.csv` |
 
 **Speed:** the node logs the time each stage takes every 5 seconds, and `/perception/status` has the frame
 rate. The Jetson's power mode (`nvpmodel`, `jetson_clocks`) is the professor's setting, so we don't touch
@@ -326,6 +346,21 @@ A track that still sits on top of someone who already has an ID never gets an ID
 5. Drift guard: samples that suddenly don't look like the person (the tracker followed someone else after
    a crossing) are kept out of their appearance memory, and the ID is corrected if someone else matches.
 
+**Other angles (from above, from behind).** A person seen from a new angle can look unlike every stored
+sample. So that their memory covers all sides:
+
+- A new appearance sample is saved at 30% confidence and up (`reid_min_conf`), not only at 50%, so the
+  less confident views from above or behind get remembered too.
+- When a person's 12 samples are full, the one most like the others is dropped, so the memory keeps a
+  spread of angles instead of only the most recent ones.
+- A person is scored by their **single most similar sample**, so a view from above matches the sample
+  taken from above instead of being averaged with front views.
+- On a GPU, re-ID uses the full-size `osnet_ibn_x1_0`, which copes better with new viewpoints and
+  lighting (about 10x the CPU time of `osnet_x0_5`, which stays the default on a CPU).
+- With `world_frame` set, a remembered person can only be matched if they could have walked from
+  where they were last seen (`reid_max_speed`, 3 m/s, plus 1 m for depth noise), so a look-alike
+  across the room can't take their ID.
+
 **Measured** on OpenCV's `vtest.avi` (80 s of pedestrians crossing, partly hidden by a lamp post and a sign),
 comparing the previous node code on the `zed-camera` branch (run unchanged, with ROS mocked) to the new
 pipeline. Same model (`yolo11s.pt`), same settings, CPU, and clothing-color re-ID in both (the OSNet
@@ -364,10 +399,10 @@ cd ~/VideoGuidanceSystem
 bash setup_zed.sh
 ```
 
-It clones Proj_1 to `~/Proj_1` (for the camera code), adds `lap` to `~/yolo_ros2_env` (ByteTrack
-needs it; otherwise it is downloaded on first run), saves `yolov8n.pt` in the repo folder, saves the
-camera's factory calibration, turns off USB autosuspend for the ZED, and adds the `zed-demo` command.
-After that, no internet is needed.
+It clones Proj_1 to `~/Proj_1` (for the camera code), adds `lap` to `~/yolo_ros2_env` (BoT-SORT
+needs it; otherwise it is downloaded on first run), saves the YOLO and both OSNet weights in the repo
+folder, saves the camera's factory calibration, turns off USB autosuspend for the ZED, and adds the
+`zed-demo` and `sim-demo` commands. After that, no internet is needed.
 
 **Run** (in a new terminal; you can plug the camera in after starting):
 
@@ -375,7 +410,8 @@ After that, no internet is needed.
 zed-demo                                  # same as: ros2 launch ./zed.launch.py
 zed-demo flip:=true                       # camera mounted upside down
 zed-demo stale_timeout:=5.0               # people keep their ID for up to 5 s out of view
-zed-demo record:=true bag_name:=zed_test  # also record color, depth and /rosout to a rosbag
+zed-demo record:=true bag_name:=zed_test  # also record color, depth, /rosout and the results
+zed-demo classes:="[person, car]"         # also track cars (re-identification is for people only)
 ```
 
 In a VM, connect the camera to the VM first (VMware: **VM → Removable Devices → Stereolabs ZED →
@@ -383,7 +419,7 @@ Connect**). `zed-demo` keeps ROS 2 on this computer (`ROS_LOCALHOST_ONLY=1`) so 
 on a shared network don't mix in; run `export ROS_LOCALHOST_ONLY=1` in other terminals to see the
 topics, or launch with `localhost_only:=false`.
 
-**IDs through short gaps:** ByteTrack keeps a hidden person's ID for `track_buffer` processed frames.
+**IDs through short gaps:** BoT-SORT keeps a hidden person's ID for `track_buffer` processed frames.
 The node now sets that from `stale_timeout` and the measured frame rate, so a person who leaves the
 view and comes back within `stale_timeout` seconds keeps their ID on any machine (sim, laptop or
 Jetson). After longer they are logged as left and come back with a new ID.
@@ -417,18 +453,21 @@ How it works ([`reidentifier.py`](reidentifier.py), based on Angel's re-ID in `a
    who is **not in view right now** (so two people in view never share an ID). The best match
    above `reid_threshold`, clearly better than the second best, gets that person's ID back;
    otherwise the person gets a new ID.
-3. Every 5 frames, a new sample of each person in clear view (confident, not overlapping anyone)
-   is added to their memory (up to 12 varied samples per person), so they are recognized from
-   different angles.
+3. Every 5 frames, a new sample of each person in clear view (at least 30% confidence, not
+   overlapping anyone) is added to their memory (up to 12 samples per person, keeping a spread of
+   angles), so they are recognized from different angles. See
+   [Other angles](#detection-and-tracking-quality).
 
-`setup_zed.sh` downloads the OSNet weights (`osnet_x0_5_msmt17.pth`, from torchreid's model zoo
-on Google Drive). Without them, re-identification falls back to clothing colors (Angel's color
+`setup_zed.sh` downloads both OSNet models (from torchreid's model zoo on Google Drive). On a CPU the
+node uses the small `osnet_x0_5` (about 60 ms for 3 people on a laptop); `reid_model:=osnet_ibn_x1_0_msmt17.pth`
+forces the full-size one. Without either, re-identification falls back to clothing colors (Angel's color
 histogram), which mixes up people in similar clothes. Options:
 
 | Option | Effect |
 | --- | --- |
 | `reid_threshold:=0.6` | similarity needed to count as the same person (default 0.65 with OSNet). Lower if returning people get new IDs; raise if two people get mixed up. The log lines show the scores |
 | `reid:=false` | turn re-identification off |
+| `world_frame:=map` | position check (needs TF from the camera to that frame) |
 
 It recognizes people by their whole appearance (mostly clothes and build), not faces, so someone
 who changes clothes gets a new ID, and people dressed alike can be confused. The memory is kept
@@ -462,47 +501,125 @@ on plain walls and ceilings.
 
 `zed-demo` also serves the web dashboard at http://localhost:8080 (`web_port:=0` turns it off).
 
-Node parameters (defaults keep the simulation behavior unchanged; the Jetson launch uses the ZED values too):
+Node parameters (the Jetson launch uses the ZED values too):
 
 | Parameter | Default | ZED launch |
 | --- | --- | --- |
 | `camera_topic` | Gazebo camera topic | `/zed/zed_node/rgb/color/rect/image` |
 | `depth_topic` | empty (no distances) | `/zed/zed_node/depth/depth_registered` |
 | `camera_qos` | `sensor_data` | `reliable` (best effort drops the ZED's ~1 MB images) |
-| `process_every` | `3` | `1` |
-| `imgsz` | `320` | `640` |
+| `process_every` | `1` | `1` |
+| `model` / `imgsz` | `yolov8n.pt` / `320` | `yolo11s.pt` / `640` |
+| `classes` | `["person"]` | `[person]` |
 | `show_window` | `true` | `true` (`false` on the drone) |
-| `tracker` | `bytetrack_occlusion.yaml` | `botsort_jetson.yaml` |
-| `conf` | `0.35` | `0.1` |
-| `min_hits` | `1` | `3` |
+| `tracker` | `botsort_jetson.yaml` (`botsort_sim.yaml` in the sim) | `botsort_jetson.yaml` |
+| `conf` | `0.1` | `0.1` |
+| `min_hits` | `3` | `3` |
 | `device` | `auto` (GPU if PyTorch sees one) | `auto` |
 | `engine` | `auto` (TensorRT engine if built) | `auto` |
-| `reid` | `false` | `true` |
+| `reid` | `true` | `true` |
+| `reid_model` | empty: `osnet_ibn_x1_0` on a GPU, `osnet_x0_5` on a CPU | empty |
+| `reid_min_conf` | `0.3` (lowest confidence for a new appearance sample) | `0.3` |
+| `world_frame` / `reid_max_speed` | empty (off) / `3.0` m/s | `world_frame:=` option |
 | `tracker_reid` | `auto` (appearance in BoT-SORT on a GPU) | `auto` |
 | `dedup` | `true` (remove duplicate boxes) | `true` |
 | `web_port` | `0` (off) | `8080` |
-| `log_csv` | empty (off) | empty |
+| `log_csv` | `~/yolo_tracking_log.csv` (empty = off) | same |
+| `uav` / `mavros_ns` | `true` / `/mavros` | `uav:=` option, default `false` |
+| `uav_timeout` / `uav_publish_tf` | `1.0` s / `false` | same |
 
-## Testing
+## UAV pose and state (MAVROS)
 
-With the simulation running, in a second terminal:
+`uav_state.py` reads the UAV's pose (`/mavros/local_position/pose`) and state (`/mavros/state`:
+connected, armed, flight mode) from PX4 through MAVROS. The node shows them in its status line, for
+example `UAV armed OFFBOARD, at (1.0, 2.0, 5.0) m, heading 90°`, adds them to `/perception/status` and
+to every CSV row (`uav_x`, `uav_y`, `uav_z`, `uav_yaw`). Missing or late MAVROS messages never stop
+tracking: the node logs one warning when they go missing and one when they are back.
+
+- In the simulation: `mavros:=true` starts MAVROS and has the node read it. It also publishes the pose
+  to TF (`map` -> `base_link`), since nothing else does there.
+- On the drone: `uav:=true`. Leave `uav_publish_tf` off when the ZED wrapper's positional tracking
+  already publishes that TF (a frame can only have one parent).
+- On a laptop (`zed-demo`): off by default (no drone).
+
+Other teams that need the UAV's own pose subscribe to MAVROS directly.
+
+## Measuring performance
+
+`evaluate_tracking.py` turns the CSV log into a report. It needs only Python, so it also runs on a log
+copied to another computer.
 
 ```bash
-python3 scenario.py entry_exit                    # person enters, leaves, re-enters
-python3 scenario.py occlusion --occlude-time 2.5  # a box hides the person briefly
-python3 scenario.py all --hold 5.0
+python3 evaluate_tracking.py                     # the last run in ~/yolo_tracking_log.csv
+python3 evaluate_tracking.py --list              # the runs in the file (the node appends)
+python3 evaluate_tracking.py --run 2 --people 3  # run 2, in which 3 different people were filmed
+python3 evaluate_tracking.py --json              # machine-readable
 ```
 
-**Expected results** (check the YOLO node's log output):
+```
+Run 2 of 2: 100 frames, 9.9 s
+  Frame rate         10.0 fps
+  Latency            mean 41.6 ms, median 42.0, 95% under 49.0, max 49.0
+  Detection          people in 70.0% of frames, 0.8 per frame, mean confidence 0.8
+  IDs                2 different, 1.0 per real person (1.0 is ideal)
+  Entries            3: 1 re-identified, 2 new
+  Track continuity   1.5 entries per ID (1 = never lost), longest stretch 2.4 s on average, ...
+  UAV pose           known in 50.0% of frames
+```
 
-- **entry_exit:** `Object entered` → `Object left` after the stale timeout → `Object entered` again on re-entry.
-- **occlusion:** the person keeps the **same ID** after the box moves away.
+**IDs per real person** is the main number for identity tracking: film a known number of people
+(walking around them, from above, from behind), pass `--people`, and compare runs or settings. 1.0
+means everyone kept one ID; 2.0 means each person was split into two IDs on average. `--min-fps`,
+`--max-latency-p95` (ms) and `--max-ids-per-person` make it exit with code 1 when a limit is missed.
 
-**Automated tests** (duplicate-box removal and ID decisions; no camera, ROS or model needed):
+## Automated tests
+
+**Simulation scenarios, checked automatically.** With the simulation running (Terminal 1), in
+Terminal 2:
+
+```bash
+python3 scenario_test.py                  # entry/exit and occlusion, about 2.5 minutes
+python3 scenario_test.py entry_exit --hold 30
+```
+
+It moves the person and the box like `scenario.py`, follows the node's CSV log and checks: the person
+enters and gets an ID, leaves after the stale timeout, comes back with the **same ID** (re-identified by
+appearance, possibly after a closer look), only one ID is used, and a short occlusion keeps the ID with
+no "left" event. Each check prints PASS or FAIL.
+
+Because the scenario knows when the person is really in view, it also measures **detection accuracy**
+against that ground truth:
+
+```
+Detection accuracy (ground truth from the scenario):
+  Person in view:  detected in 412 of 450 frames (91.6%)
+  No one in view:  false detections in 3 of 300 frames (1.0%)
+```
+
+"Detected" means detected and tracked with an ID. The first second after each change is skipped
+(`--settle`). `--min-detection-rate 80 --max-false-rate 5` turn these into checks. Then comes the
+performance report; the exit code is 1 if any check failed.
+
+**Recorded footage.** Replays a rosbag (ZED or simulation) through the node with the matching settings
+and a temporary CSV, then checks the report against limits:
+
+```bash
+source /opt/ros/humble/setup.bash
+python3 replay_test.py class1 --people 3 --max-ids-per-person 1.5 --min-fps 2
+python3 replay_test.py class1 --people 3 --param reid_threshold:=0.6     # compare a setting
+```
+
+Recording the same scene once (`zed-demo record:=true bag_name:=class1`) and replaying it after every
+change shows whether the change helped. Use `--rate 0.5` on a slow computer.
+
+**Unit tests** (duplicate-box removal and ID decisions; no camera, ROS or model needed):
 
 ```bash
 ~/yolo_ros2_env/bin/python tests/test_perception.py
 ```
+
+**Manual scenarios:** `python3 scenario.py entry_exit` / `occlusion` / `all` run the same Gazebo
+scenarios without checking, to watch the node's log yourself.
 
 **On recorded video, without ROS or a camera** (any computer; the same pipeline as the node):
 
@@ -515,7 +632,7 @@ python3 scenario.py all --hold 5.0
 
 It prints every enter / leave event and, at the end, the number of different IDs and duplicate boxes removed.
 
-`--hold` must be longer than the node's `stale_timeout` for exit events to appear. The person model must be downloaded from Gazebo Fuel to `~/.gz/fuel/fuel.gazebosim.org/openrobotics/models/scrubs/2/model.sdf`.
+For the scenarios, `--hold` must be longer than the node's `stale_timeout` for exit events to appear. The person model must be downloaded from Gazebo Fuel to `~/.gz/fuel/fuel.gazebosim.org/openrobotics/models/scrubs/2/model.sdf`.
 
 ## Agile process
 

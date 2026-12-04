@@ -17,6 +17,9 @@ Usage (after running ./setup_zed.sh once):
     zed-demo imgsz:=960                       # more far-away people, ~2x slower
     zed-demo reid_threshold:=0.6              # re-identify returning people more readily
     zed-demo reid:=false                      # no re-identification (IDs only last stale_timeout)
+    zed-demo world_frame:=map                 # with TF (Jetson + ZED wrapper): position-aware re-ID
+    zed-demo classes:="[person, car]"        # also track cars (re-ID is for people only)
+    zed-demo uav:=true                        # on the drone: read the UAV pose and state from MAVROS
 
 Ctrl+C stops everything, and rosbag2 closes the bag cleanly.
 """
@@ -46,10 +49,12 @@ ZED_USB_DIR = os.path.join(HOME, "Proj_1", "zed_usb")
 ZED = "/zed/zed_node/"
 RGB_TOPIC = ZED + "rgb/color/rect/image"
 DEPTH_TOPIC = ZED + "depth/depth_registered"
+RGB_INFO_TOPIC = ZED + "rgb/color/rect/camera_info"
 RECORD_TOPICS = [
-    RGB_TOPIC, ZED + "rgb/color/rect/camera_info",
+    RGB_TOPIC, RGB_INFO_TOPIC,
     DEPTH_TOPIC, ZED + "depth/camera_info",
     "/rosout",
+    "/perception/detections", "/perception/tracks", "/perception/track_events", "/perception/status",
 ]
 
 
@@ -67,6 +72,10 @@ def launch_setup(context):
             LogInfo(msg=f"Run the setup once (needs internet): bash {os.path.join(HERE, 'setup_zed.sh')}"),
             Shutdown(reason="setup missing"),
         ]
+
+    # Passed only when set: an empty "-p name:=" would not be read as an empty string.
+    world_frame = LaunchConfiguration("world_frame").perform(context)
+    optional = ["-p", f"world_frame:={world_frame}"] if world_frame else []
 
     flip = LaunchConfiguration("flip")
     stale_timeout = LaunchConfiguration("stale_timeout")
@@ -91,6 +100,8 @@ def launch_setup(context):
             cmd=[VENV_PYTHON, YOLO_NODE, "--ros-args",
                  "-p", f"camera_topic:={RGB_TOPIC}",
                  "-p", f"depth_topic:={DEPTH_TOPIC}",
+                 # Intrinsics: with depth, they give each person's 3D position (/perception/tracks).
+                 "-p", f"camera_info_topic:={RGB_INFO_TOPIC}",
                  "-p", "camera_qos:=reliable",
                  # The ZED gives far fewer frames per second than the sim on a CPU: use every one.
                  "-p", "process_every:=1",
@@ -105,11 +116,15 @@ def launch_setup(context):
                  "-p", "conf:=0.1",
                  "-p", ["min_hits:=", LaunchConfiguration("min_hits")],
                  # Re-identification: recognize returning people by appearance, no time limit.
+                 "-p", ["classes:=", LaunchConfiguration("classes")],
                  "-p", ["reid:=", LaunchConfiguration("reid")],
                  "-p", ["reid_threshold:=", LaunchConfiguration("reid_threshold")],
                  "-p", ["stale_timeout:=", stale_timeout],
                  "-p", ["show_window:=", show_window],
-                 "-p", ["web_port:=", LaunchConfiguration("web_port")]],
+                 "-p", ["web_port:=", LaunchConfiguration("web_port")],
+                 # UAV pose/state from MAVROS: only with uav:=true (no drone on a laptop).
+                 "-p", ["uav:=", LaunchConfiguration("uav")],
+                 *optional],
             # yolov8n.pt is loaded from the repo folder (setup_zed.sh downloads it there), so no
             # internet is needed when this runs.
             cwd=HERE,
@@ -143,12 +158,22 @@ def generate_launch_description():
         DeclareLaunchArgument("resolution", default_value="VGA",
                               description="ZED resolution: VGA (672x376) or HD720 (1280x720, more "
                                           "detail for far people, but depth takes ~4x the CPU; needs USB 3)"),
+        DeclareLaunchArgument("classes", default_value="[person]",
+                              description="Classes to detect and track (YOLO's COCO names), "
+                                          "e.g. \"[person, car]\"; re-identification is for people"),
         DeclareLaunchArgument("reid", default_value="true",
                               description="Recognize people who come back (left the view, or the camera "
                                           "left the room) by appearance, and give them their old ID"),
         DeclareLaunchArgument("reid_threshold", default_value="-1",
                               description="Appearance similarity needed to count as the same person; "
                                           "-1 = the model's default (OSNet 0.65)"),
+        DeclareLaunchArgument("world_frame", default_value="",
+                              description="Fixed TF frame (e.g. map or odom) for people's world "
+                                          "positions; re-ID then rules out people last seen too far "
+                                          "away. Empty = off (needs a TF publisher, e.g. the ZED "
+                                          "wrapper's positional tracking on the Jetson)"),
+        DeclareLaunchArgument("uav", default_value="false",
+                              description="Read the UAV pose and state from MAVROS (on the drone)"),
         DeclareLaunchArgument("min_hits", default_value="3",
                               description="Frames in a row a person must be tracked before getting an ID"),
         DeclareLaunchArgument("show_window", default_value="true",

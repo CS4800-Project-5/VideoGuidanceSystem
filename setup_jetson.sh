@@ -10,7 +10,7 @@
 #   .venv/            Python environment for our code. It sees the Jetson's own ROS 2, TensorRT and
 #                     PyTorch, and only adds what is missing (Ultralytics etc.) without replacing them.
 #   .ros_ws/          only if vision_msgs is missing: built here from source, for our use only
-#   yolo11s*.pt/.engine, osnet_x0_5_msmt17.pth   model weights and the TensorRT engine
+#   yolo11s*.pt/.engine, osnet_*_msmt17.pth       model weights and the TensorRT engine
 #   .vgs_config       where ROS 2 and the ZED wrapper live, which ZED this is; read by run_jetson.sh
 # To undo everything: delete those files (or the whole folder).
 set -eo pipefail
@@ -134,7 +134,9 @@ fi
 if [ -x "$VENV/bin/python" ]; then ok "Python environment $VENV"; else missing "Python environment $VENV"; fi
 if [ -f "$HERE/${MODEL%.pt}_${IMGSZ}_fp16.engine" ]; then ok "TensorRT engine ${MODEL%.pt}_${IMGSZ}_fp16.engine"
 else missing "TensorRT engine for $MODEL (built by setup)"; fi
-if [ -s "$HERE/osnet_x0_5_msmt17.pth" ]; then ok "OSNet re-ID weights"; else missing "OSNet re-ID weights"; fi
+for w in osnet_ibn_x1_0 osnet_x0_5; do
+  if [ -s "$HERE/${w}_msmt17.pth" ]; then ok "OSNet re-ID weights $w"; else missing "OSNet re-ID weights $w"; fi
+done
 if [ -f "$CONFIG" ]; then ok "settings file .vgs_config"; else missing "settings file .vgs_config"; fi
 if [ -n "$ROS_SETUP" ]; then
   running=$(timeout 10 bash -c "source '$ROS_SETUP' >/dev/null 2>&1; ros2 topic list" 2>/dev/null \
@@ -255,24 +257,28 @@ else
   echo "No TensorRT Python bindings: YOLO runs with PyTorch on the GPU instead."
 fi
 
-step "Person re-identification model (OSNet, from torchreid's model zoo on Google Drive)"
-REID_WEIGHTS="$HERE/osnet_x0_5_msmt17.pth"
-if [ ! -s "$REID_WEIGHTS" ]; then
-  "$VENV/bin/gdown" --quiet "https://drive.google.com/uc?id=1DHgmb6XV4fwG3n-CnCM0zdL9nMsZ9_RF" -O "$REID_WEIGHTS" \
-    || rm -f "$REID_WEIGHTS"
-fi
-if (cd "$HERE" && "$VENV/bin/python" -c "
+step "Person re-identification models (OSNet, from torchreid's model zoo on Google Drive)"
+# osnet_ibn_x1_0: full size, copes better with new viewpoints and lighting; the default on the GPU.
+# osnet_x0_5: small and fast; the fallback (and the default on a CPU).
+for model in "osnet_ibn_x1_0 1q3Sj2ii34NlfxA4LvmHdWO_75NDRmECJ" "osnet_x0_5 1DHgmb6XV4fwG3n-CnCM0zdL9nMsZ9_RF"; do
+  set -- $model
+  REID_WEIGHTS="$HERE/${1}_msmt17.pth"
+  if [ ! -s "$REID_WEIGHTS" ]; then
+    "$VENV/bin/gdown" --quiet "https://drive.google.com/uc?id=$2" -O "$REID_WEIGHTS" || rm -f "$REID_WEIGHTS"
+  fi
+  if (cd "$HERE" && "$VENV/bin/python" -c "
 from reidentifier import OSNetExtractor
 import numpy as np
 f = OSNetExtractor('$REID_WEIGHTS', device='cuda:0').extract(np.zeros((256, 128, 3), np.uint8))
 assert f is not None and f.shape == (512,)
-print('ok: OSNet works on the GPU')
+print('ok: OSNet $1 works on the GPU')
 "); then :; else
-  echo "Could not download or load the OSNet weights. Re-identification will use clothing colors"
-  echo "(less accurate). Download the osnet_x0_5 MSMT17 model from"
-  echo "  https://drive.google.com/file/d/1DHgmb6XV4fwG3n-CnCM0zdL9nMsZ9_RF/view"
-  echo "save it as $REID_WEIGHTS and run this script again."
-fi
+    echo "Could not download or load the $1 weights. Re-identification falls back to the other OSNet"
+    echo "model, or to clothing colors (less accurate). Download the $1 MSMT17 model from"
+    echo "  https://drive.google.com/file/d/$2/view"
+    echo "save it as $REID_WEIGHTS and run this script again."
+  fi
+done
 
 # ---------------------------------------------------------------- settings
 step "ZED model (only used if run_jetson.sh has to start the ZED itself)"

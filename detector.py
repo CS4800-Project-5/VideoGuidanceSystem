@@ -55,10 +55,11 @@ def export_engine(weights, imgsz=640, half=True, workspace=None):
 
 
 class PersonDetector:
-    """Detects people. detect(frame) -> (boxes N x 4 [x1, y1, x2, y2] in pixels, confidences N)."""
+    """Detects people (or the classes given). detect(frame) -> (boxes N x 4 [x1, y1, x2, y2] in
+    pixels, confidences N, class ids N)."""
 
     def __init__(self, weights="yolo11s.pt", device="auto", imgsz=640, conf=0.1, iou=0.6,
-                 engine="auto", half=True, max_det=100, logger=None):
+                 engine="auto", half=True, max_det=100, logger=None, classes=("person",)):
         from ultralytics import YOLO
 
         self.log = logger or (lambda msg: print(msg))
@@ -99,6 +100,15 @@ class PersonDetector:
             except Exception:
                 self._precision = {"half": True}
         self.name = os.path.splitext(os.path.basename(weights))[0]
+        # Classes to detect, by the model's (COCO) names, e.g. ("person", "car"). Unknown names are
+        # reported and ignored; with none left, people.
+        self.names = {int(k): str(v) for k, v in dict(self.model.names).items()}
+        by_name = {v: k for k, v in self.names.items()}
+        wanted = [str(c).strip() for c in (classes or ("person",)) if str(c).strip()]
+        unknown = [c for c in wanted if c not in by_name]
+        if unknown:
+            self.log(f"Unknown classes {unknown} ignored. The model knows: {', '.join(self.names.values())}")
+        self.class_ids = [by_name[c] for c in wanted if c in by_name] or [PERSON]
         # Warm up (allocates GPU memory and builds kernels), so the first real frame isn't slow.
         self.detect(np.zeros((360, 640, 3), np.uint8))
 
@@ -107,13 +117,21 @@ class PersonDetector:
         where = "GPU" if self.on_gpu else "CPU"
         return f"{self.name} {self.backend} {precision} on {where}"
 
+    def label(self, class_id):
+        """Class name for a class id, e.g. 0 -> "person"."""
+        return self.names.get(int(class_id), str(int(class_id)))
+
+    def class_id(self, label):
+        """Class id for a class name, e.g. "person" -> 0 ("" if unknown)."""
+        return next((k for k, v in self.names.items() if v == label), "")
+
     def detect(self, frame):
         result = self.model.predict(
             frame,
             imgsz=self.imgsz,
             conf=self.conf,
             iou=self.iou,
-            classes=[PERSON],
+            classes=getattr(self, "class_ids", [PERSON]),
             device=self.device,
             max_det=self.max_det,
             verbose=False,
@@ -121,6 +139,7 @@ class PersonDetector:
         )[0]
         boxes = result.boxes
         if boxes is None or len(boxes) == 0:
-            return np.zeros((0, 4), np.float32), np.zeros(0, np.float32)
+            return np.zeros((0, 4), np.float32), np.zeros(0, np.float32), np.zeros(0, np.int32)
         return (boxes.xyxy.cpu().numpy().astype(np.float32),
-                boxes.conf.cpu().numpy().astype(np.float32))
+                boxes.conf.cpu().numpy().astype(np.float32),
+                boxes.cls.cpu().numpy().astype(np.int32))

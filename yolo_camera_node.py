@@ -6,8 +6,11 @@ people who come back, measures their distance with the ZED's depth, and publishe
                                                             ->  OpenCV window and web dashboard
 
 Runs the same on the Jetson Orin Nano (TensorRT on the GPU, launched by jetson.launch.py), on a
-laptop with the ZED over USB (zed.launch.py) and in the Gazebo simulation (sim.launch.py). The
-parameter defaults keep the simulation's original behavior; the launch files set the rest.
+laptop with the ZED over USB (zed.launch.py) and in the Gazebo simulation (sim.launch.py). Tracking
+is BoT-SORT only (the camera is always moving); the launch files set the camera and model.
+
+Also reads the UAV's pose and state from PX4 through MAVROS (uav_state.py), and logs every
+detection and event to a CSV file (tracking_logger.py) for evaluate_tracking.py and the tests.
 
 Published topics (docs/ros_interfaces.md has the message contents):
     /perception/detections       vision_msgs/Detection2DArray  every person box after cleanup
@@ -34,8 +37,10 @@ import numpy as np  # noqa: E402
 import rclpy  # noqa: E402
 from cv_bridge import CvBridge  # noqa: E402
 from rcl_interfaces.msg import ParameterDescriptor  # noqa: E402
+from rclpy.duration import Duration  # noqa: E402
 from rclpy.executors import SingleThreadedExecutor  # noqa: E402
 from rclpy.node import Node  # noqa: E402
+from rclpy.time import Time  # noqa: E402
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data  # noqa: E402
 from sensor_msgs.msg import CameraInfo, Image  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
@@ -46,8 +51,14 @@ try:
 except ImportError:   # sudo apt install ros-humble-vision-msgs
     HAVE_VISION_MSGS = False
 
+try:
+    from tf2_ros import Buffer, TransformListener
+except ImportError:   # no world positions without tf2 (sudo apt install ros-humble-tf2-ros-py)
+    Buffer = TransformListener = None
+
 from display import Display  # noqa: E402
 from pipeline import Pipeline, PipelineConfig  # noqa: E402
+from uav_state import UavState  # noqa: E402
 
 # Default camera: the Gazebo simulation. The ZED launch files set camera_topic and depth_topic.
 CAMERA_TOPIC = "/world/default/model/x500_mono_cam_0/link/camera_link/sensor/camera/image"
@@ -95,8 +106,21 @@ class YoloCameraNode(Node):
         self.camera_topic = None   # set once subscribed
         self.depth_topic = ""
         self.camera_info_topic = None
-        # Process one out of every `process_every` frames (the sim's CPU-saving default is 3).
-        self.process_every = max(1, int(p("process_every", 3)))
+        # Process one out of every `process_every` frames. BoT-SORT follows a moving camera best
+        # when it sees every frame.
+        self.process_every = max(1, int(p("process_every", 1)))
+        # Fixed TF frame (e.g. "map" or "odom") that TF connects to the camera's frame. With it,
+        # re-identification rules out remembered people who were last seen too far away to have
+        # walked to a new track (reid_max_speed). Empty = off (appearance only).
+        self.world_frame = p("world_frame", "")
+        self.tf_buffer = None
+        self.tf_warned = False
+        if self.world_frame:
+            if Buffer is None:
+                self.get_logger().warn("tf2_ros is not installed, so world_frame is ignored")
+            else:
+                self.tf_buffer = Buffer()
+                self.tf_listener = TransformListener(self.tf_buffer, self)
 
         # ---- Perception (pipeline.py) ----
         cfg = PipelineConfig(
@@ -104,18 +128,26 @@ class YoloCameraNode(Node):
             device=p("device", "auto"),
             engine=str(p("engine", "auto")),
             imgsz=int(p("imgsz", 320)),
-            conf=float(p("conf", 0.35, num)),
+            # Detections below this are dropped. BoT-SORT uses weak ones (down to its
+            # track_low_thresh) only to keep following people it already tracks.
+            conf=float(p("conf", 0.1, num)),
             iou=float(p("iou", 0.6, num)),
             dedup=bool(p("dedup", True)),
-            tracker=p("tracker", os.path.join(HERE, "bytetrack_occlusion.yaml")),
+            # Classes to detect and track, by YOLO's (COCO) names: -p classes:="[person, car]".
+            # Re-identification by appearance is for people only.
+            classes=tuple(p("classes", ["person"])),
+            tracker=p("tracker", os.path.join(HERE, "botsort_jetson.yaml")),
             tracker_reid=str(p("tracker_reid", "auto")),
-            min_hits=int(p("min_hits", 1)),
+            min_hits=int(p("min_hits", 3)),
             stale_timeout=float(p("stale_timeout", 3.0, num)),
-            reid=bool(p("reid", False)),
-            reid_model=p("reid_model", os.path.join(HERE, "osnet_x0_5_msmt17.pth")),
+            reid=bool(p("reid", True)),
+            # OSNet weights; empty = by device: osnet_ibn_x1_0 on a GPU, osnet_x0_5 on a CPU.
+            reid_model=p("reid_model", ""),
             reid_threshold=float(p("reid_threshold", -1.0, num)),
             reid_memory=float(p("reid_memory", 0.0, num)),
             reid_every=int(p("reid_every", 5)),
+            reid_min_conf=float(p("reid_min_conf", 0.3, num)),
+            reid_max_speed=float(p("reid_max_speed", 3.0, num)),
         )
         self.stale_timeout = cfg.stale_timeout
         self.pipeline = Pipeline(cfg, logger=self.get_logger())
@@ -132,12 +164,29 @@ class YoloCameraNode(Node):
             title="VideoGuidanceSystem (H for keys)",
             logger=self.get_logger(),
         )
-        log_csv = p("log_csv", "")
+        # CSV log of every detection and event, for evaluate_tracking.py and the tests.
+        # Empty = off.
+        log_csv = p("log_csv", "~/yolo_tracking_log.csv")
         self.csv = None
         if log_csv:
             from tracking_logger import TrackingLogger
             self.csv = TrackingLogger(log_csv)
             self.get_logger().info(f"Logging detections and events to {self.csv.log_path}")
+
+        # ---- UAV pose and state from PX4 through MAVROS (uav_state.py) ----
+        # uav:=false = don't read MAVROS (e.g. the ZED on a laptop, where there is no drone).
+        self.uav = None
+        mavros_ns = p("mavros_ns", "/mavros")
+        if bool(p("uav", True)) and mavros_ns:
+            self.uav = UavState(
+                self, mavros_ns,
+                # Seconds without a pose/state message before it counts as missing.
+                stale_after=float(p("uav_timeout", 1.0, num)),
+                # Publish the UAV pose to TF (map -> base_link). Off when something else (e.g. the
+                # ZED wrapper's positional tracking) already publishes that TF.
+                publish_tf=bool(p("uav_publish_tf", False)),
+            )
+            self.create_timer(0.5, self.uav.check)
 
         self.pub_detections = self.pub_tracks = None
         if HAVE_VISION_MSGS:
@@ -338,7 +387,9 @@ class YoloCameraNode(Node):
                 intrinsics = (fx * sx, fy * sy, cx * sx, cy * sy)
 
             stamp = _seconds(color_msg.header.stamp)
-            result = self.pipeline.process(frame, stamp, depth=depth, intrinsics=intrinsics)
+            to_world = (lambda pos: self.to_world(color_msg.header, pos)) if self.tf_buffer else None
+            result = self.pipeline.process(frame, stamp, depth=depth, intrinsics=intrinsics,
+                                           to_world=to_world)
         except Exception as error:   # keep running on a bad frame, but say why
             self.get_logger().error(f"Image processing error: {error}")
             if self.csv:
@@ -349,11 +400,16 @@ class YoloCameraNode(Node):
         self.handle_events(result.events, result)
         self.publish_detections(result, color_msg.header)
         if self.csv:
+            total = result.timings.get("total", 0.0)
+            uav_pose = self.uav.current_pose() if self.uav is not None else None
             for person in result.people:
-                self.csv.log_detection(self.frame_count, person.person_id, 0, "person", person.confidence,
-                                       person.box, result.timings.get("total", 0.0))
+                self.csv.log_detection(self.frame_count, person.person_id,
+                                       self.pipeline.detector.class_id(person.label), person.label,
+                                       person.confidence, person.box, total, stamp=stamp,
+                                       position=person.position, uav_pose=uav_pose)
             if not result.people:
-                self.csv.log_frame_without_detections(self.frame_count, result.timings.get("total", 0.0))
+                self.csv.log_frame_without_detections(self.frame_count, total, stamp=stamp,
+                                                      uav_pose=uav_pose)
 
         want_topic = (self.publish_annotated and self.pub_annotated.get_subscription_count() > 0
                       and time.monotonic() - self.last_annotated >= 1.0 / max(0.1, self.annotated_fps))
@@ -377,26 +433,30 @@ class YoloCameraNode(Node):
             self.pub_events.publish(String(data=json.dumps(event.as_dict())))
             self.display.event(event)
             if self.csv:
+                detail = event.reason if event.kind == "left" else event.how
+                if event.kind == "entered" and event.score is not None and event.how in ("reidentified", "late"):
+                    detail = f"{event.how} {event.score:.3f}"
                 self.csv.log_tracking_event(self.frame_count, verb, event.person_id,
-                                            result.timings.get("total", 0.0) if result else 0.0)
+                                            result.timings.get("total", 0.0) if result else "",
+                                            stamp=event.stamp, detail=detail)
 
     def publish_detections(self, result, header):
         if not HAVE_VISION_MSGS:
             return
         detections = Detection2DArray(header=header)
         tracks = Detection2DArray(header=header)
-        for box, conf, pid in result.detections:
-            detections.detections.append(self._detection(header, box, conf, pid))
+        for box, conf, pid, label in result.detections:
+            detections.detections.append(self._detection(header, box, conf, pid, label=label))
         for person in result.people:
             tracks.detections.append(self._detection(header, person.box, person.confidence, person.person_id,
-                                                     person.position))
+                                                     person.position, person.label))
         # Published for every processed frame, even when empty, so subscribers can tell
         # "nobody in view" from "node not running".
         self.pub_detections.publish(detections)
         self.pub_tracks.publish(tracks)
 
     @staticmethod
-    def _detection(header, box, conf, pid, position=None):
+    def _detection(header, box, conf, pid, position=None, label="person"):
         d = Detection2D(header=header)
         d.id = "" if pid is None else str(pid)
         x1, y1, x2, y2 = box
@@ -407,7 +467,7 @@ class YoloCameraNode(Node):
             center.x, center.y = float((x1 + x2) / 2), float((y1 + y2) / 2)
         d.bbox.size_x, d.bbox.size_y = float(x2 - x1), float(y2 - y1)
         hyp = ObjectHypothesisWithPose()
-        hyp.hypothesis.class_id = "person"
+        hyp.hypothesis.class_id = label
         hyp.hypothesis.score = float(conf)
         if position is not None:   # meters, camera optical frame (x right, y down, z forward)
             hyp.pose.pose.position.x, hyp.pose.pose.position.y, hyp.pose.pose.position.z = map(float, position)
@@ -425,6 +485,8 @@ class YoloCameraNode(Node):
                       remembered=len(identity.people), detector=self.pipeline.detector.describe())
         if latency is not None:
             status["latency_ms"] = round(latency, 1)
+        if self.uav is not None:
+            status["uav"] = self.uav.summary()
         self.pub_status.publish(String(data=json.dumps(status)))
 
     def log_status(self, result, latency):
@@ -440,7 +502,34 @@ class YoloCameraNode(Node):
             f"-> {len(result.people)} people with an ID, {len(result.pending)} being confirmed; "
             f"{len(self.pipeline.identity.people)} remembered. {self.pipeline.fps:.1f} fps, {latency:.0f} ms "
             f"(detect {t.get('detect', 0):.0f}, features {t.get('features', 0):.0f}, "
-            f"track {t.get('track', 0):.0f}, identity {t.get('identity', 0):.0f})")
+            f"track {t.get('track', 0):.0f}, identity {t.get('identity', 0):.0f})"
+            + (f"; {self.uav.summary()}" if self.uav is not None else ""))
+
+    def to_world(self, header, position):
+        """A camera-frame position in world_frame (via TF), or None if unknown."""
+        if self.tf_buffer is None or position is None or not header.frame_id:
+            return None
+        try:
+            try:
+                t = self.tf_buffer.lookup_transform(self.world_frame, header.frame_id,
+                                                    Time.from_msg(header.stamp))
+            except Exception:
+                # The image may be newer than the last transform: use the latest one.
+                t = self.tf_buffer.lookup_transform(self.world_frame, header.frame_id, Time(),
+                                                    timeout=Duration(seconds=0))
+        except Exception as error:
+            if not self.tf_warned:
+                self.tf_warned = True
+                self.get_logger().warn(f"No transform {header.frame_id} -> {self.world_frame} ({error}); "
+                                       "re-ID matches on appearance only until there is one")
+            return None
+        q, tr = t.transform.rotation, t.transform.translation
+        # Rotate the point by the quaternion (v' = v + 2w(q x v) + 2 q x (q x v)), then translate.
+        v = np.array(position, float)
+        u = np.array([q.x, q.y, q.z])
+        c = np.cross(u, v)
+        v = v + 2 * q.w * c + 2 * np.cross(u, c)
+        return (v[0] + tr.x, v[1] + tr.y, v[2] + tr.z)
 
     def close(self):
         self.display.close()
