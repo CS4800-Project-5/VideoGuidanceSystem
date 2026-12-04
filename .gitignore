@@ -13,3 +13,6 @@ __pycache__/
 .venv/
 .ros_ws/
 .vgs_config
+
+# IDE settings
+.idea/
