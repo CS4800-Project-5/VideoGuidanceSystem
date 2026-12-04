@@ -35,7 +35,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 # Paths are relative to whoever runs this, so it works on every teammate's machine.
 PX4_DIR = os.path.join(HOME, "PX4-Autopilot")
 VENV_PYTHON = os.path.join(HOME, "yolo_ros2_env", "bin", "python")
-YOLO_NODE = os.path.join(HOME, "yolo_camera_node.py")
+YOLO_NODE = os.environ.get("YOLO_NODE", os.path.join(HOME, "yolo_camera_node.py"))
 QGC_APPIMAGE = os.path.join(HOME, "Downloads", "QGroundControl-4.4.3.AppImage")
 
 CAMERA_TOPIC = "/world/default/model/x500_mono_cam_0/link/camera_link/sensor/camera/image"
