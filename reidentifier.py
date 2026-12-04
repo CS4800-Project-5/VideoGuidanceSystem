@@ -226,11 +226,16 @@ class ReIdentifier:
     def __len__(self):
         return len(self.banks)
 
-    def score(self, feature, person_id):
-        """How well a feature matches a person: their single most similar sample. The bank holds
-        views from different angles, so a person seen from above or behind matches their sample
-        from that angle instead of being averaged with their front views."""
-        return float(max(self.extractor.similarity(feature, f) for f in self.banks[person_id]))
+    def score(self, feature, person_id, top=1):
+        """How well a feature matches a person: the mean of their `top` most similar samples.
+
+        top=1 (recognizing someone): their single most similar sample. The bank holds views from
+        different angles, so a person seen from above or behind matches their sample from that
+        angle instead of being averaged with their front views.
+        top=3 (checking that a tracked person still looks like themselves, identity.py's drift
+        guard): stricter, so a swapped person can't pass on one lucky sample."""
+        sims = sorted((self.extractor.similarity(feature, f) for f in self.banks[person_id]), reverse=True)
+        return float(np.mean(sims[:max(1, int(top))]))
 
     def reachable(self, person_id, position, stamp):
         """False if the person was last seen too far away to be at `position` (world frame) now."""
