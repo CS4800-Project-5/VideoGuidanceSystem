@@ -328,7 +328,10 @@ class IdentityManager:
             return
         track.since_sample = 0
         if self.reid.samples(pid) >= 3:
-            own = self.reid.score(f, pid)
+            # Does the sample still look like this person? Average of the 3 best matches (stricter
+            # than the single best used for recognizing people), so the tracker following the
+            # wrong person after a crossing isn't hidden by one lucky sample.
+            own = self.reid.score(f, pid, top=3)
             if own < self.reid.threshold - 0.3:
                 self._suspicious_sample(track, f, stamp, visible)
                 return
