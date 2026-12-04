@@ -41,6 +41,8 @@ class TrackInput:
     confidence: float
     feature: object = None    # appearance feature (np.ndarray) or None
     distance: float = None    # meters, or None
+    label: str = "person"     # class name; re-identification is for people only
+    world: tuple = None       # position in a fixed world frame (m), for re-ID's position check
 
 
 @dataclass
@@ -53,6 +55,7 @@ class Event:
     closest: int = None       # new person: the most similar remembered person
     needed: float = None      # new person: similarity that would have been needed
     reason: str = ""          # left: why
+    label: str = "person"     # class name
 
     def describe(self):
         if self.kind == "left":
@@ -84,7 +87,8 @@ class Event:
                 "tracker": "found again by the tracker"}.get(self.how, "new person")
 
     def as_dict(self):
-        out = {"event": self.kind, "track_id": self.person_id, "stamp": round(self.stamp, 3)}
+        out = {"event": self.kind, "track_id": self.person_id, "stamp": round(self.stamp, 3),
+               "class": self.label}
         if self.kind == "left":
             out["reason"] = self.reason
         else:
@@ -105,6 +109,7 @@ class Person:
     position: tuple = None    # x, y, z in meters in the camera's optical frame (set by the pipeline)
     badge: str = ""           # short note for the display, e.g. "re-ID 0.82"
     trail: list = field(default_factory=list)
+    label: str = "person"     # class name
 
 
 class _Track:
@@ -123,6 +128,8 @@ class _Track:
         self.distance = None
         self.overlap = 0.0
         self.feature = None
+        self.label = "person"
+        self.world = None
 
 
 class _PersonState:
@@ -138,13 +145,17 @@ class _PersonState:
         self.badge_until = 0.0
         self.last_late_check = 0.0
         self.trail = deque(maxlen=48)     # (stamp, x, y) of the feet
+        self.label = "person"
 
 
 class IdentityManager:
     def __init__(self, reid=None, min_hits=3, stale_timeout=3.0, sample_every=5,
                  min_samples=3, decide_wait=0.7, late_window=4.0, nearby_seconds=1.5,
-                 trail_seconds=2.0):
+                 trail_seconds=2.0, min_sample_conf=0.5):
         self.reid = reid
+        # Lowest confidence at which a new appearance sample of a person is saved. Low enough that
+        # views from above or behind (where YOLO is less sure) still get remembered.
+        self.min_sample_conf = float(min_sample_conf)
         self.min_hits = max(1, int(min_hits))
         self.stale_timeout = float(stale_timeout)
         self.sample_every = max(1, int(sample_every))
@@ -174,6 +185,8 @@ class IdentityManager:
         if self.reid is None:
             return False
         track = self.tracks.get(tracker_id)
+        if track is not None and track.label != "person":
+            return False
         if track is None or track.person_id is None:
             return True
         return track.since_sample + 1 >= self.sample_every
@@ -208,7 +221,9 @@ class IdentityManager:
             track.box = boxes[i]
             track.confidence = float(inp.confidence)
             track.distance = inp.distance
-            track.feature = inp.feature
+            track.feature = inp.feature if inp.label == "person" else None
+            track.label = inp.label
+            track.world = inp.world
             track.overlap = max_overlap(boxes[i], boxes[:i] + boxes[i + 1:])
             seen.append(track)
             if track.person_id is not None:
@@ -245,7 +260,8 @@ class IdentityManager:
             if person is None or stamp - person.last_seen > self.stale_timeout:
                 self.in_view.discard(pid)
                 gone = 0.0 if person is None else stamp - person.last_seen
-                self.events.append(Event("left", pid, stamp, reason=f"unseen for {gone:.1f}s"))
+                self.events.append(Event("left", pid, stamp, reason=f"unseen for {gone:.1f}s",
+                                         label="person" if person is None else person.label))
         if self.reid is not None:
             self.reid.expire(stamp)
 
@@ -262,7 +278,7 @@ class IdentityManager:
                 person_id=track.person_id, tracker_id=track.tracker_id, box=track.box,
                 confidence=track.confidence, distance=track.distance,
                 badge=p.badge if stamp < p.badge_until else "",
-                trail=[(x, y) for s, x, y in p.trail if s >= cutoff],
+                trail=[(x, y) for s, x, y in p.trail if s >= cutoff], label=p.label,
             ))
         people.sort(key=lambda person: person.person_id)
         return people, pending, self.events
@@ -270,7 +286,9 @@ class IdentityManager:
     def remove_all(self, stamp, reason):
         """Everyone leaves the view at once (camera stopped). Their appearance stays remembered."""
         for pid in sorted(self.in_view):
-            self.events.append(Event("left", pid, stamp, reason=reason))
+            person = self.people.get(pid)
+            self.events.append(Event("left", pid, stamp, reason=reason,
+                                     label="person" if person is None else person.label))
         out = list(self.events)
         self.in_view.clear()
         self.events = []
@@ -294,17 +312,19 @@ class IdentityManager:
         person.trail.append((stamp, (track.box[0] + track.box[2]) / 2, track.box[3]))
         if pid not in self.in_view:
             self.in_view.add(pid)
-            self.events.append(Event("entered", pid, stamp, how="tracker"))
+            self.events.append(Event("entered", pid, stamp, how="tracker", label=person.label))
 
-        if self.reid is None:
+        if self.reid is None or track.label != "person":
             return
+        if track.world is not None:
+            self.reid.seen(pid, stamp, track.world)
         track.since_sample += 1
         f = track.feature
         if f is None or track.since_sample < self.sample_every:
             return
         # A clear view only: confident, and not overlapping someone else, whose clothes would end
         # up in this person's appearance memory.
-        if track.confidence < 0.5 or track.overlap > 0.2:
+        if track.confidence < self.min_sample_conf or track.overlap > 0.2:
             return
         track.since_sample = 0
         if self.reid.samples(pid) >= 3:
@@ -344,7 +364,7 @@ class IdentityManager:
     def _duplicate_of_someone(self, track, stamp):
         """True if the track's box sits on a person who already has an ID in this frame."""
         for t in self.tracks.values():
-            if t.person_id is None or t.last_stamp != stamp or t is track:
+            if t.person_id is None or t.last_stamp != stamp or t is track or t.label != track.label:
                 continue
             if ios_matrix([track.box], [t.box])[0, 0] > 0.8 and same_distance(track.distance, t.distance):
                 return True
@@ -365,14 +385,16 @@ class IdentityManager:
 
         matches = {}
         if self.reid is not None:
-            queries = {t.tracker_id: mean_feature(t.features) for t in candidates if t.features}
+            queries = {t.tracker_id: mean_feature(t.features) for t in candidates
+                       if t.features and t.label == "person"}
             if queries:
-                matches = self.reid.match(queries, exclude=visible)
+                matches = self.reid.match(queries, exclude=visible, stamp=stamp,
+                                          positions={t.tracker_id: t.world for t in candidates})
 
         candidates.sort(key=lambda t: -t.hits)
         for track in candidates:
             pid, score, closest = matches.get(track.tracker_id, (None, None, None))
-            if self.reid is None:
+            if self.reid is None or track.label != "person":
                 decided = True
             else:
                 decided = (len(track.features) >= self.min_samples
@@ -399,7 +421,7 @@ class IdentityManager:
         h = y2 - y1
         query = mean_feature(track.features) if self.reid is not None else None
         for pid, person in self.people.items():
-            if pid in visible or person.box is None:
+            if pid in visible or person.box is None or person.label != track.label:
                 continue
             gone = stamp - person.last_seen
             if gone <= 0 or gone > self.nearby_seconds:
@@ -436,6 +458,7 @@ class IdentityManager:
         person = self.people.get(pid)
         if person is None:
             person = self.people[pid] = _PersonState(pid, stamp)
+            person.label = track.label
         person.how = how
         person.last_seen = stamp
         person.box = track.box
@@ -445,15 +468,15 @@ class IdentityManager:
             person.badge, person.badge_until = f"re-ID {score:.2f}", stamp + 2.5
         elif how == "nearby":
             person.badge, person.badge_until = "re-acquired", stamp + 1.5
-        if self.reid is not None:
+        if self.reid is not None and track.label == "person":
             for feature in track.features:
                 self.reid.add(pid, feature, stamp)
-            self.reid.seen(pid, stamp)
+            self.reid.seen(pid, stamp, track.world)
         track.features.clear()
         if pid not in self.in_view:
             self.in_view.add(pid)
             self.events.append(Event("entered", pid, stamp, how=how, score=score,
-                                     closest=closest, needed=needed))
+                                     closest=closest, needed=needed, label=person.label))
 
     def _late_correction(self, stamp, visible):
         for pid, person in list(self.people.items()):
@@ -465,8 +488,10 @@ class IdentityManager:
             if self.reid.samples(pid) < 2:
                 continue
             older = [p for p in self.people if p < pid]
+            here = next((t.world for t in self.tracks.values() if t.person_id == pid), None)
             result = self.reid.match({pid: self.reid.bank_mean(pid)}, exclude=visible,
-                                     candidates=older, threshold=self.reid.threshold + 0.03)
+                                     candidates=older, threshold=self.reid.threshold + 0.03,
+                                     positions={pid: here}, stamp=stamp)
             target, score, _ = result[pid]
             if target is not None:
                 self._merge(pid, target, stamp, visible, score)

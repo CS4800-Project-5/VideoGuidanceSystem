@@ -16,10 +16,11 @@ class Detections:
     """The minimal "results" object the Ultralytics trackers read: conf, cls, xywh, xyxy, and boolean
     indexing. Avoids depending on ultralytics.engine.results internals."""
 
-    def __init__(self, xyxy, conf):
+    def __init__(self, xyxy, conf, cls=None):
         self.xyxy = np.asarray(xyxy, dtype=np.float32).reshape(-1, 4)
         self.conf = np.asarray(conf, dtype=np.float32).reshape(-1)
-        self.cls = np.zeros(len(self.conf), dtype=np.float32)
+        self.cls = (np.zeros(len(self.conf), dtype=np.float32) if cls is None
+                    else np.asarray(cls, dtype=np.float32).reshape(-1))
         xy = (self.xyxy[:, :2] + self.xyxy[:, 2:]) / 2
         self.xywh = np.concatenate([xy, self.xyxy[:, 2:] - self.xyxy[:, :2]], axis=1)
 
@@ -27,7 +28,7 @@ class Detections:
         return len(self.conf)
 
     def __getitem__(self, index):
-        return Detections(self.xyxy[index], self.conf[index])
+        return Detections(self.xyxy[index], self.conf[index], self.cls[index])
 
 
 def load_config(path):
@@ -94,8 +95,8 @@ class Tracker:
             out[i] = f
         return out
 
-    def update(self, boxes, confidences, frame, features=None):
-        dets = Detections(boxes, confidences)
+    def update(self, boxes, confidences, frame, features=None, classes=None):
+        dets = Detections(boxes, confidences, classes)
         feats = None
         if self.use_features and features is not None and len(dets):
             feats = self._features_array(features, len(dets))

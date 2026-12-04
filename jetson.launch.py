@@ -13,6 +13,9 @@ Python environment), then start with:
     ./run_jetson.sh model:=yolo11n.pt              # faster, finds fewer far-away people
     ./run_jetson.sh record:=true bag_name:=flight1 # also record the camera and results to a rosbag
     ./run_jetson.sh show_window:=false             # headless: use the web dashboard
+    ./run_jetson.sh uav:=true                      # on the drone: read the UAV pose and state from MAVROS
+    ./run_jetson.sh world_frame:=map               # with the ZED's positional tracking: position-aware re-ID
+    ./run_jetson.sh classes:="[person, car]"       # also track cars (re-ID is for people only)
 
 The web dashboard is at http://<jetson-ip>:8080 (the address is printed at start).
 Ctrl+C stops what this launch started (never a ZED that was already running).
@@ -116,6 +119,9 @@ def launch_setup(context):
         "stale_timeout": arg("stale_timeout"),
         "reid": arg("reid"),
         "reid_threshold": arg("reid_threshold"),
+        "classes": arg("classes"),
+        "world_frame": arg("world_frame"),
+        "uav": arg("uav"),
         "show_window": show_window,
         "web_port": arg("web_port") if arg("web").lower() == "true" else "0",
         "log_csv": arg("log_csv"),
@@ -172,7 +178,16 @@ def generate_launch_description():
         DeclareLaunchArgument("record", default_value="false",
                               description="Record camera, depth and results with rosbag2"),
         DeclareLaunchArgument("bag_name", default_value="vgs_flight"),
-        DeclareLaunchArgument("log_csv", default_value="",
-                              description="Write every detection and event to this CSV file"),
+        DeclareLaunchArgument("log_csv", default_value=os.path.join(HERE, "yolo_tracking_log.csv"),
+                              description="Write every detection and event to this CSV file "
+                                          "(for evaluate_tracking.py); kept in the repo folder"),
+        DeclareLaunchArgument("classes", default_value="[person]",
+                              description="Classes to detect and track (YOLO's COCO names), "
+                                          "e.g. \"[person, car]\"; re-identification is for people"),
+        DeclareLaunchArgument("world_frame", default_value="",
+                              description="Fixed TF frame (map, odom) for position-aware re-ID; needs the "
+                                          "ZED's positional tracking (or MAVROS) to publish TF. Empty = off"),
+        DeclareLaunchArgument("uav", default_value="false",
+                              description="Read the UAV pose and state from MAVROS (on the drone)"),
         OpaqueFunction(function=launch_setup),
     ])

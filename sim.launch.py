@@ -6,7 +6,7 @@ Usage (source ROS once in the terminal, then launch):
     ros2 launch ./sim.launch.py
     ros2 launch ./sim.launch.py software_render:=true mavros:=true qgc:=true
     ros2 launch ./sim.launch.py record:=true bag_name:=object_occlusion_test
-    ros2 launch ./sim.launch.py tracker:=botsort   # same tracking settings as zed-demo
+    ros2 launch ./sim.launch.py reid:=false        # no re-identification
 
 Ctrl+C stops everything, and rosbag2 closes the bag cleanly.
 """
@@ -43,26 +43,19 @@ FCU_URL = "udp://127.0.0.1:14540@127.0.0.1:14580"
 
 
 def yolo_node(context):
-    """The YOLO node, with the tracking settings chosen by the `tracker` argument:
-    bytetrack: the original settings (ByteTrack, every 3rd frame, ID on first sight).
-    botsort:   the same settings as zed.launch.py (BoT-SORT with camera motion compensation,
-               every frame, weak detections kept for existing tracks, ID after 3 frames),
-               except tracking starts at 25% confidence (botsort_sim.yaml). Re-identification is
-               on unless reid:=false.
-    """
-    tracker = LaunchConfiguration("tracker").perform(context)
+    """The YOLO node with the same tracking settings as zed.launch.py (BoT-SORT with camera
+    motion compensation, every frame, weak detections kept for existing tracks, an ID after
+    3 frames in a row, re-identification), except tracking starts at 25% confidence
+    (botsort_sim.yaml), because YOLO is less confident about the rendered person."""
     args = ["-p", f"stale_timeout:={LaunchConfiguration('stale_timeout').perform(context)}",
-            "-p", f"show_window:={LaunchConfiguration('show_window').perform(context)}"]
-    if tracker == "botsort":
-        # botsort_sim.yaml: like botsort_jetson.yaml (the ZED's settings), but it starts tracking at 25% confidence instead
-        # of 40%, because YOLO is less confident about the rendered person.
-        args += ["-p", f"tracker:={os.path.join(HERE, 'botsort_sim.yaml')}",
-                 "-p", "conf:=0.1",
-                 "-p", "min_hits:=3",
-                 "-p", "process_every:=1",
-                 "-p", f"reid:={LaunchConfiguration('reid').perform(context)}"]
-    elif tracker != "bytetrack":
-        raise ValueError(f"tracker must be 'bytetrack' or 'botsort', not '{tracker}'")
+            "-p", f"show_window:={LaunchConfiguration('show_window').perform(context)}",
+            "-p", f"tracker:={os.path.join(HERE, 'botsort_sim.yaml')}",
+            "-p", f"reid:={LaunchConfiguration('reid').perform(context)}",
+            "-p", f"classes:={LaunchConfiguration('classes').perform(context)}",
+            # With MAVROS: read the drone's pose and state, and publish the pose to TF
+            # (map -> base_link); nothing else publishes TF in the simulation.
+            "-p", f"uav:={LaunchConfiguration('mavros').perform(context)}",
+            "-p", f"uav_publish_tf:={LaunchConfiguration('mavros').perform(context)}"]
     return [ExecuteProcess(
         cmd=[VENV_PYTHON, YOLO_NODE, "--ros-args", *args],
         # yolov8n.pt is loaded from (and downloaded to) the repo folder.
@@ -93,13 +86,13 @@ def generate_launch_description():
         DeclareLaunchArgument("qgc", default_value="false",
                               description="Start QGroundControl"),
         DeclareLaunchArgument("yolo", default_value="true",
-                              description="Start the YOLO + ByteTrack node"),
-        DeclareLaunchArgument("tracker", default_value="bytetrack",
-                              description="'bytetrack' (original settings) or 'botsort' "
-                                          "(same tracking settings as zed.launch.py)"),
+                              description="Start the YOLO + BoT-SORT node"),
+        DeclareLaunchArgument("classes", default_value="[person]",
+                              description="Classes to detect and track (YOLO's COCO names), "
+                                          "e.g. \"[person, car]\""),
         DeclareLaunchArgument("reid", default_value="true",
-                              description="With tracker:=botsort: recognize returning objects by "
-                                          "appearance (reidentifier.py)"),
+                              description="Recognize returning people by appearance "
+                                          "(reidentifier.py)"),
         DeclareLaunchArgument("stale_timeout", default_value="3.0",
                               description="Seconds an object can be out of view and keep its ID"),
         DeclareLaunchArgument("show_window", default_value="true",
@@ -178,7 +171,8 @@ def generate_launch_description():
 
         # ---- Optional: rosbag2 recording ----
         ExecuteProcess(
-            cmd=["ros2", "bag", "record", CAMERA_TOPIC, "/rosout", "-o", bag_name],
+            cmd=["ros2", "bag", "record", CAMERA_TOPIC, "/rosout", "/perception/tracks",
+                 "/perception/track_events", "-o", bag_name],
             output="screen",
             condition=IfCondition(record),
         ),

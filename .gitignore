@@ -16,3 +16,6 @@ __pycache__/
 
 # IDE settings
 .idea/
+
+# CSV logs written by the node (log_csv)
+yolo_tracking_log*.csv
