@@ -3,3 +3,13 @@ __pycache__/
 
 # YOLO weights (ultralytics downloads them on first run)
 *.pt
+*.pth
+
+# TensorRT engines and ONNX exports (built on each Jetson by setup_jetson.sh)
+*.engine
+*.onnx
+
+# Jetson: local Python environment, workspace and settings made by setup_jetson.sh
+.venv/
+.ros_ws/
+.vgs_config
